@@ -1132,6 +1132,149 @@ def test_planning_history_retention_and_past_month_attendance(client):
         db.close()
 
 
+def test_auto_fill_seances_prof_and_multi_session_alert(client):
+    """Vérifie :
+    1. L'endpoint /api/dashboard/seances-prof qui auto-remplit groupe et heure selon date/heure/prof.
+    2. L'application d'une déclaration 'Toute la journée' à TOUTES les séances du professeur ce jour-là.
+    3. L'application d'une déclaration multi-jours à TOUTES les séances du professeur sur la période.
+    4. L'isolation d'une déclaration sur une seule séance spécifique.
+    """
+    db = SessionLocal()
+    test_prof = "__TEST_PROF_AUTOFILL__"
+    grp_a = "__GRP_A__"
+    grp_b = "__GRP_B__"
+    grp_c = "__GRP_C__"
+
+    # Connexion Admin / Scolarité
+    res_login = client.post('/api/auth/login', json={"username": "admin", "password": "admin2024"})
+    assert res_login.status_code == 200
+    token = res_login.get_json()['token']
+    auth_header = {"Authorization": f"Bearer {token}"}
+
+    try:
+        # Création de 2 cours le 19/11/2026 avec 2 groupes différents, et 1 cours le 20/11/2026
+        c1 = Cours(date="19/11/2026", hd="08:30", hf="10:00", prof=test_prof, groupe=grp_a, module="Automatisme", salle="S10", Cycle="Ingénieur")
+        c2 = Cours(date="19/11/2026", hd="10:15", hf="11:45", prof=test_prof, groupe=grp_b, module="Robotique", salle="S12", Cycle="Ingénieur")
+        c3 = Cours(date="20/11/2026", hd="14:00", hf="15:30", prof=test_prof, groupe=grp_c, module="IA", salle="Lab1", Cycle="Ingénieur")
+        db.add_all([c1, c2, c3])
+        db.commit()
+
+        # 1. Test /api/dashboard/seances-prof pour le 19/11/2026
+        res = client.get(f'/api/dashboard/seances-prof?prof={test_prof}&date=2026-11-19')
+        assert res.status_code == 200
+        data = res.get_json()
+        assert data['total_seances'] == 2
+        assert grp_a in data['groupes']
+        assert grp_b in data['groupes']
+
+        # 1b. Test auto-remplissage avec heure précise 08:30
+        res_h1 = client.get(f'/api/dashboard/seances-prof?prof={test_prof}&date=2026-11-19&heure=08:30-10:00')
+        assert res_h1.status_code == 200
+        data_h1 = res_h1.get_json()
+        assert data_h1['suggested_groupe'] == grp_a
+        assert data_h1['suggested_heure'] == "08:30-10:00"
+
+        # 1c. Test auto-remplissage avec heure précise 10:15
+        res_h2 = client.get(f'/api/dashboard/seances-prof?prof={test_prof}&date=2026-11-19&heure=10:15-11:45')
+        assert res_h2.status_code == 200
+        data_h2 = res_h2.get_json()
+        assert data_h2['suggested_groupe'] == grp_b
+        assert data_h2['suggested_heure'] == "10:15-11:45"
+
+        # 1d. Test avec 'Toute la journée'
+        res_allday = client.get(f'/api/dashboard/seances-prof?prof={test_prof}&date=2026-11-19&heure=Toute+la+journée')
+        assert res_allday.status_code == 200
+        data_allday = res_allday.get_json()
+        assert data_allday['suggested_groupe'] == "Tous les groupes"
+        assert data_allday['suggested_heure'] == "Toute la journée"
+
+        # 1e. Test jour avec 1 seule séance (20/11/2026) : auto-détection directe
+        res_single = client.get(f'/api/dashboard/seances-prof?prof={test_prof}&date=2026-11-20')
+        assert res_single.status_code == 200
+        data_s = res_single.get_json()
+        assert data_s['total_seances'] == 1
+        assert data_s['suggested_groupe'] == grp_c
+        assert data_s['suggested_heure'] == "14:00-15:30"
+
+        # 1f. Test multi-jours (19/11 au 20/11)
+        res_multi = client.get(f'/api/dashboard/seances-prof?prof={test_prof}&date=2026-11-19&date_fin=2026-11-20')
+        assert res_multi.status_code == 200
+        data_m = res_multi.get_json()
+        assert data_m['total_seances'] == 3
+        assert data_m['is_multi_day'] is True
+        assert data_m['suggested_groupe'] == "Tous les groupes"
+
+        # 2. Test déclaration séance spécifique (08:30 uniquement)
+        res_dec_spec = client.post('/api/declare-retard-absence', json={
+            "type": "ABSENCE",
+            "prof": test_prof,
+            "groupe": grp_a,
+            "heure": "08:30-10:00",
+            "motif": "Absence ponctuelle",
+            "date_debut": "2026-11-19"
+        }, headers=auth_header)
+        assert res_dec_spec.status_code == 200
+
+        res_att_spec = client.get(f'/api/dashboard/attendance?prof={test_prof}&date_debut=2026-11-19&date_fin=2026-11-19')
+        assert res_att_spec.status_code == 200
+        prof_info = res_att_spec.get_json()['professors'][0]
+        sessions_map = {s['hd']: s['status'] for s in prof_info['sessions']}
+        assert sessions_map['08:30'] == "Absent"
+        assert sessions_map['10:15'] == "Présent"
+
+        # Nettoyage absence spécifique
+        db.query(Absence).filter_by(prof=test_prof).delete()
+        db.commit()
+
+        # 3. Test déclaration 'Toute la journée' le 19/11 : DOIT APPLIQUER À TOUTES LES SÉANCES DU PROF
+        res_dec_all = client.post('/api/declare-retard-absence', json={
+            "type": "ABSENCE",
+            "prof": test_prof,
+            "groupe": "Tous les groupes",
+            "heure": "Toute la journée",
+            "motif": "Maladie journée",
+            "date_debut": "2026-11-19"
+        }, headers=auth_header)
+        assert res_dec_all.status_code == 200
+
+        res_att_all = client.get(f'/api/dashboard/attendance?prof={test_prof}&date_debut=2026-11-19&date_fin=2026-11-19')
+        assert res_att_all.status_code == 200
+        prof_info_all = res_att_all.get_json()['professors'][0]
+        sessions_map_all = {s['hd']: s['status'] for s in prof_info_all['sessions']}
+        assert sessions_map_all['08:30'] == "Absent"
+        assert sessions_map_all['10:15'] == "Absent"
+
+        # Nettoyage
+        db.query(Absence).filter_by(prof=test_prof).delete()
+        db.commit()
+
+        # 4. Test déclaration multi-jours (19/11 au 20/11) : DOIT COUVRIR TOUTES LES SÉANCES DES 2 JOURS
+        res_dec_multi = client.post('/api/declare-retard-absence', json={
+            "type": "ABSENCE",
+            "prof": test_prof,
+            "groupe": "Tous les groupes",
+            "heure": "Toute la journée",
+            "motif": "Mission déplacement",
+            "date_debut": "2026-11-19",
+            "date_fin": "2026-11-20"
+        }, headers=auth_header)
+        assert res_dec_multi.status_code == 200
+
+        res_att_multi = client.get(f'/api/dashboard/attendance?prof={test_prof}&date_debut=2026-11-19&date_fin=2026-11-20')
+        assert res_att_multi.status_code == 200
+        prof_info_m = res_att_multi.get_json()['professors'][0]
+        assert prof_info_m['total_sessions'] == 3
+        for s in prof_info_m['sessions']:
+            assert s['status'] == "Absent"
+
+    finally:
+        db.query(Cours).filter_by(prof=test_prof).delete()
+        db.query(Absence).filter_by(prof=test_prof).delete()
+        db.commit()
+        db.close()
+
+
+
 
 
 

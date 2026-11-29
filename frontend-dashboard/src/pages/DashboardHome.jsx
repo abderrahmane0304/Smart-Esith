@@ -103,6 +103,9 @@ const DashboardHome = () => {
   const [sallesGroupe, setSallesGroupe] = useState([]);
   const [raCustomGroup, setRaCustomGroup] = useState(false);
   const [salleCustomGroup, setSalleCustomGroup] = useState(false);
+  const [profSeances, setProfSeances] = useState([]);
+  const [profSeancesLoading, setProfSeancesLoading] = useState(false);
+  const [autoFilledInfo, setAutoFilledInfo] = useState('');
 
   const showNotification = (text, type = 'success') => {
     setMessage(text);
@@ -345,14 +348,135 @@ const DashboardHome = () => {
     return grp.includes(selectedFiliere.toUpperCase());
   };
 
+  const fetchProfSeances = async (prof, dateDebut, dateFin, currentHeure) => {
+    if (!prof) {
+      setProfSeances([]);
+      setAutoFilledInfo('');
+      return;
+    }
+    try {
+      setProfSeancesLoading(true);
+      const params = new URLSearchParams();
+      params.append('prof', prof);
+      if (dateDebut) params.append('date', dateDebut);
+      if (dateFin && dateFin !== dateDebut) params.append('date_fin', dateFin);
+      if (currentHeure) params.append('heure', currentHeure);
+
+      const res = await apiClient.get(`/dashboard/seances-prof?${params.toString()}`);
+      const data = res.data || {};
+      const list = data.seances || [];
+      setProfSeances(list);
+
+      const isMulti = Boolean(dateFin && dateFin > dateDebut);
+      const isAllDay = Boolean(currentHeure && /toute|journee|journée|all/i.test(currentHeure));
+
+      if (isMulti) {
+        setRaData(prev => ({
+          ...prev,
+          groupe: prev.groupe && prev.groupe !== '__custom__' && prev.groupe !== 'Tous les groupes' ? prev.groupe : 'Tous les groupes',
+          heure: prev.heure || 'Toute la journée'
+        }));
+        setAutoFilledInfo(`Période multi-jours : s'applique à toutes les séances (${list.length} séance(s) trouvée(s))`);
+      } else if (isAllDay) {
+        setRaData(prev => ({
+          ...prev,
+          groupe: data.suggested_groupe || 'Tous les groupes'
+        }));
+        setAutoFilledInfo(`Toute la journée : s'applique à toutes les séances du professeur (${list.length} séance(s) trouvée(s))`);
+      } else if (data.suggested_groupe) {
+        setRaData(prev => ({
+          ...prev,
+          groupe: data.suggested_groupe,
+          heure: prev.heure || data.suggested_heure || ''
+        }));
+        if (list.length === 1) {
+          setAutoFilledInfo(`Séance unique : ${data.suggested_heure} avec ${data.suggested_groupe}`);
+        } else if (data.suggested_heure) {
+          setAutoFilledInfo(`Séance de ${data.suggested_heure} : groupe ${data.suggested_groupe}`);
+        }
+      } else if (list.length === 0) {
+        setAutoFilledInfo('');
+      }
+    } catch (err) {
+      console.error('Erreur chargement séances prof:', err);
+    } finally {
+      setProfSeancesLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (activeTab === 'alertes' && raData.prof) {
+      fetchProfSeances(raData.prof, raData.date_debut, raData.date_fin, raData.heure);
+    } else {
+      setProfSeances([]);
+      setAutoFilledInfo('');
+    }
+  }, [activeTab, raData.prof, raData.date_debut, raData.date_fin]);
+
+  const handleHeureSelect = (heureVal, forceGroup, sessionObj) => {
+    const isAllDay = /toute|journee|journée|all/i.test(heureVal);
+    const isMulti = Boolean(raData.date_fin && raData.date_fin > raData.date_debut);
+
+    if (isMulti || isAllDay) {
+      const allGrp = profSeances.length > 0 && profSeances.every(s => s.groupe === profSeances[0].groupe)
+        ? profSeances[0].groupe
+        : 'Tous les groupes';
+      setRaData(prev => ({ ...prev, heure: heureVal, groupe: allGrp }));
+      setAutoFilledInfo(`Toute la journée : s'applique à toutes les séances (${profSeances.length} séance(s) programmée(s))`);
+      return;
+    }
+
+    if (forceGroup) {
+      setRaData(prev => ({ ...prev, heure: heureVal, groupe: forceGroup }));
+      if (sessionObj) {
+        setAutoFilledInfo(`Séance ${sessionObj.horaire} : ${forceGroup} (${sessionObj.module || sessionObj.salle || ''})`);
+      }
+      return;
+    }
+
+    // Recherche de correspondance dans profSeances
+    let matchedGroup = '';
+    let matchedDetails = '';
+    if (profSeances && profSeances.length > 0) {
+      const match = profSeances.find(s => {
+        if (s.horaire === heureVal || s.hd === heureVal) return true;
+        const hClean = heureVal.replace(/\s+/g, '');
+        const sClean = s.horaire.replace(/\s+/g, '');
+        return sClean.includes(hClean) || hClean.includes(s.hd);
+      });
+      if (match) {
+        matchedGroup = match.groupe;
+        matchedDetails = `Séance ${match.horaire} : ${match.groupe} (${match.module || match.salle || ''})`;
+      }
+    }
+
+    setRaData(prev => ({
+      ...prev,
+      heure: heureVal,
+      groupe: matchedGroup || prev.groupe
+    }));
+
+    if (matchedGroup) {
+      setAutoFilledInfo(matchedDetails);
+    }
+  };
+
   const handleRA = async (e) => {
     e.preventDefault();
     try {
+      const isAllDay = /toute|journee|journée|all/i.test(raData.heure);
+      const isMulti = Boolean(raData.date_fin && raData.date_fin !== raData.date_debut);
+
+      let finalGroupe = raData.groupe;
+      if (!finalGroupe && (isAllDay || isMulti)) {
+        finalGroupe = 'Tous les groupes';
+      }
+
       const payload = {
         type: raData.type,
         prof: raData.prof,
-        groupe: raData.groupe,
-        heure: raData.heure,
+        groupe: finalGroupe || raData.groupe,
+        heure: isAllDay ? 'Toute la journée' : (isMulti && !raData.heure ? 'Toute la journée' : raData.heure),
         motif: raData.motif,
         date_debut: raData.date_debut,
         date_fin: raData.type === 'ABSENCE' ? raData.date_fin : '',
@@ -362,12 +486,18 @@ const DashboardHome = () => {
       let successMsg = '';
       if (raData.type === 'ABSENCE') {
         if (raData.date_fin && raData.date_fin !== raData.date_debut) {
-          successMsg = `Absence (${raData.prof || 'Professeur'}) déclarée avec succès pour le groupe ${raData.groupe} (${res.data?.periode || `du ${raData.date_debut} au ${raData.date_fin}`})`;
+          successMsg = `Absence (${raData.prof || 'Professeur'}) déclarée pour toutes les séances (${res.data?.periode || `du ${raData.date_debut} au ${raData.date_fin}`})`;
+        } else if (isAllDay) {
+          successMsg = `Absence (${raData.prof || 'Professeur'}) déclarée pour toute la journée du ${raData.date_debut} (toutes les séances)`;
         } else {
-          successMsg = `Absence (${raData.prof || 'Professeur'}) déclarée avec succès pour le groupe ${raData.groupe} (${raData.date_debut})`;
+          successMsg = `Absence (${raData.prof || 'Professeur'}) déclarée pour le groupe ${finalGroupe} (${raData.date_debut})`;
         }
       } else {
-        successMsg = `Retard (${raData.prof || 'Professeur'}) déclaré avec succès pour le groupe ${raData.groupe} (${raData.date_debut})`;
+        if (isAllDay) {
+          successMsg = `Retard (${raData.prof || 'Professeur'}) déclaré pour toute la journée du ${raData.date_debut} (toutes les séances)`;
+        } else {
+          successMsg = `Retard (${raData.prof || 'Professeur'}) déclaré pour le groupe ${finalGroupe} (${raData.date_debut})`;
+        }
       }
       showNotification(successMsg, 'success');
       setRaData({
@@ -379,6 +509,8 @@ const DashboardHome = () => {
         date_debut: getTodayIso(),
         date_fin: ''
       });
+      setProfSeances([]);
+      setAutoFilledInfo('');
       fetchAlertes();
       fetchAttendance(attendanceSearch, selectedFiliere);
     } catch (err) {
@@ -1093,7 +1225,10 @@ const DashboardHome = () => {
                               className="dash-input w-100 form-select"
                               required
                               value={raData.prof}
-                              onChange={e => setRaData({ ...raData, prof: e.target.value })}
+                              onChange={e => {
+                                const newProf = e.target.value;
+                                setRaData(prev => ({ ...prev, prof: newProf }));
+                              }}
                             >
                               <option value="">Sélectionner un professeur ({activePeriod.professors.length} programmés)</option>
                               {activePeriod.professors.map(p => (
@@ -1109,8 +1244,132 @@ const DashboardHome = () => {
                             </div>
                           )}
                         </div>
+
+                        {/* Horaire / Séance concernée (avec auto-détection des séances du professeur) */}
                         <div className="mb-3">
-                          <label className="form-label small fw-bold text-muted mb-1">Groupe / Filière concerné(e) *</label>
+                          <label className="form-label small fw-bold text-muted mb-1">Horaire / Séance concernée *</label>
+
+                          {profSeancesLoading && (
+                            <div className="text-muted small py-1 mb-2 d-flex align-items-center gap-1">
+                              <span className="spinner-border spinner-border-sm text-primary" role="status"></span>
+                              <span>Recherche des séances programmées du professeur...</span>
+                            </div>
+                          )}
+
+                          {raData.prof && profSeances.length > 0 && (
+                            <div className="mb-2 p-2 rounded bg-light border shadow-sm">
+                              <div className="d-flex justify-content-between align-items-center mb-1">
+                                <small className="fw-bold" style={{ color: '#0B4F6C', fontSize: '0.78rem' }}>
+                                  📋 {profSeances.length} séance(s) trouvée(s) pour Prof. {raData.prof} :
+                                </small>
+                                {raData.date_fin && raData.date_fin > raData.date_debut && (
+                                  <span className="badge bg-info text-dark" style={{ fontSize: '0.68rem' }}>Période multi-jours</span>
+                                )}
+                              </div>
+                              <div className="d-flex flex-wrap gap-1">
+                                {profSeances.map(s => {
+                                  const isSelected = (raData.heure === s.horaire || raData.heure === s.hd) && raData.groupe === s.groupe;
+                                  return (
+                                    <button
+                                      key={s.id}
+                                      type="button"
+                                      className={`btn btn-sm ${isSelected ? 'btn-primary shadow-sm' : 'btn-outline-primary bg-white'} py-1 px-2 text-start`}
+                                      style={{ fontSize: '0.75rem' }}
+                                      onClick={() => {
+                                        setRaCustomGroup(false);
+                                        handleHeureSelect(s.horaire, s.groupe, s);
+                                      }}
+                                      title={`Séance du ${s.date} : ${s.module || ''} en salle ${s.salle || ''}`}
+                                    >
+                                      <strong>🕒 {s.horaire}</strong> — <span>{s.groupe}</span> {s.module ? <small className="opacity-75">({s.module})</small> : ''}
+                                    </button>
+                                  );
+                                })}
+                                <button
+                                  type="button"
+                                  className={`btn btn-sm ${raData.heure === 'Toute la journée' ? 'btn-warning text-dark fw-bold shadow-sm' : 'btn-outline-warning text-dark bg-white'} py-1 px-2`}
+                                  style={{ fontSize: '0.75rem' }}
+                                  onClick={() => {
+                                    setRaCustomGroup(false);
+                                    handleHeureSelect('Toute la journée');
+                                  }}
+                                  title="Appliquer l'alerte à toutes les séances programmées du professeur"
+                                >
+                                  ☀️ Toute la journée ({profSeances.length} séance{profSeances.length > 1 ? 's' : ''})
+                                </button>
+                              </div>
+                            </div>
+                          )}
+
+                          <input
+                            type="text"
+                            className="dash-input w-100"
+                            placeholder="Ex: 14:00-15:30 ou 10:00 ou Toute la journée"
+                            value={raData.heure}
+                            onChange={e => handleHeureSelect(e.target.value)}
+                            required
+                          />
+                          <div className="d-flex gap-1 flex-wrap mt-2">
+                            <button
+                              type="button"
+                              className={`btn btn-sm ${raData.heure === '08:30-10:00' ? 'btn-secondary text-white' : 'btn-outline-secondary'} py-0 px-2 small`}
+                              onClick={() => handleHeureSelect('08:30-10:00')}
+                            >
+                              08:30-10:00
+                            </button>
+                            <button
+                              type="button"
+                              className={`btn btn-sm ${raData.heure === '10:15-11:45' ? 'btn-secondary text-white' : 'btn-outline-secondary'} py-0 px-2 small`}
+                              onClick={() => handleHeureSelect('10:15-11:45')}
+                            >
+                              10:15-11:45
+                            </button>
+                            <button
+                              type="button"
+                              className={`btn btn-sm ${raData.heure === '14:00-15:30' ? 'btn-secondary text-white' : 'btn-outline-secondary'} py-0 px-2 small`}
+                              onClick={() => handleHeureSelect('14:00-15:30')}
+                            >
+                              14:00-15:30
+                            </button>
+                            <button
+                              type="button"
+                              className={`btn btn-sm ${raData.heure === '15:45-17:15' ? 'btn-secondary text-white' : 'btn-outline-secondary'} py-0 px-2 small`}
+                              onClick={() => handleHeureSelect('15:45-17:15')}
+                            >
+                              15:45-17:15
+                            </button>
+                            <button
+                              type="button"
+                              className={`btn btn-sm ${raData.heure === 'Toute la journée' ? 'btn-warning text-dark fw-bold' : 'btn-outline-warning text-dark'} py-0 px-2 small fw-semibold`}
+                              onClick={() => handleHeureSelect('Toute la journée')}
+                              title="S'applique à toutes les séances du professeur"
+                            >
+                              ☀️ Toute la journée
+                            </button>
+                          </div>
+                          <small className="text-muted d-block mt-1" style={{ fontSize: '0.75rem' }}>
+                            💡 Choisissez la séance exacte (le groupe se remplit automatiquement) ou cliquez sur <strong>Toute la journée</strong> pour couvrir toutes les séances.
+                          </small>
+                        </div>
+
+                        {/* Groupe / Filière concerné(e) (auto-rempli dès sélection date/prof/heure) */}
+                        <div className="mb-3">
+                          <div className="d-flex justify-content-between align-items-center mb-1">
+                            <label className="form-label small fw-bold text-muted mb-0">Groupe / Filière concerné(e) *</label>
+                            {autoFilledInfo && (
+                              <span className="badge bg-success text-white small" style={{ fontSize: '0.68rem', fontWeight: 600 }}>
+                                ✓ Auto-rempli
+                              </span>
+                            )}
+                          </div>
+
+                          {autoFilledInfo && (
+                            <div className="p-2 mb-2 rounded border border-success small d-flex align-items-center gap-2" style={{ backgroundColor: '#f0fdf4', color: '#166534', fontSize: '0.76rem' }}>
+                              <span>✨</span>
+                              <span><strong>Remplissage automatique :</strong> {autoFilledInfo}</span>
+                            </div>
+                          )}
+
                           {!raCustomGroup ? (
                             <select 
                               className="dash-input w-100 form-select" 
@@ -1126,6 +1385,19 @@ const DashboardHome = () => {
                               required
                             >
                               <option value="">Sélectionner un groupe ({groupes.length} disponibles)</option>
+
+                              {/* Option 'Tous les groupes' pour toute la journée ou période multi-jours */}
+                              <option value="Tous les groupes" style={{ fontWeight: 'bold', color: '#0B4F6C' }}>
+                                ☀️ Tous les groupes (toutes les séances du professeur)
+                              </option>
+
+                              {/* Si le groupe détecté est spécifique et n'est pas dans la liste standard */}
+                              {raData.groupe && raData.groupe !== 'Tous les groupes' && !groupes.includes(raData.groupe) && (
+                                <option value={raData.groupe} style={{ fontWeight: 'bold', color: '#15803d' }}>
+                                  ✨ {raData.groupe} (Séance du professeur)
+                                </option>
+                              )}
+
                               {groupedGroupes.Licence.length > 0 && (
                                 <optgroup label="🎓 Cycle Licence">
                                   {groupedGroupes.Licence.map(g => <option key={g} value={g}>{g}</option>)}
@@ -1153,7 +1425,7 @@ const DashboardHome = () => {
                               <input 
                                 type="text" 
                                 className="dash-input form-control" 
-                                placeholder="Nom du groupe personnalisé (ex: ITTI3G1)" 
+                                placeholder="Nom du groupe personnalisé (ex: ITTI3G1 ou Tous les groupes)" 
                                 value={raData.groupe} 
                                 onChange={e => setRaData({ ...raData, groupe: e.target.value })} 
                                 required 
@@ -1168,58 +1440,6 @@ const DashboardHome = () => {
                               </button>
                             </div>
                           )}
-                        </div>
-                        <div className="mb-3">
-                          <label className="form-label small fw-bold text-muted mb-1">Horaire / Séance concernée *</label>
-                          <input
-                            type="text"
-                            className="dash-input w-100"
-                            placeholder="Ex: 14:00-15:30 ou 10:00 ou Toute la journée"
-                            value={raData.heure}
-                            onChange={e=>setRaData({...raData, heure: e.target.value})}
-                            required
-                          />
-                          <div className="d-flex gap-1 flex-wrap mt-2">
-                            <button
-                              type="button"
-                              className="btn btn-sm btn-outline-secondary py-0 px-2 small"
-                              onClick={() => setRaData({ ...raData, heure: '08:30-10:00' })}
-                            >
-                              08:30-10:00
-                            </button>
-                            <button
-                              type="button"
-                              className="btn btn-sm btn-outline-secondary py-0 px-2 small"
-                              onClick={() => setRaData({ ...raData, heure: '10:15-11:45' })}
-                            >
-                              10:15-11:45
-                            </button>
-                            <button
-                              type="button"
-                              className="btn btn-sm btn-outline-secondary py-0 px-2 small"
-                              onClick={() => setRaData({ ...raData, heure: '14:00-15:30' })}
-                            >
-                              14:00-15:30
-                            </button>
-                            <button
-                              type="button"
-                              className="btn btn-sm btn-outline-secondary py-0 px-2 small"
-                              onClick={() => setRaData({ ...raData, heure: '15:45-17:15' })}
-                            >
-                              15:45-17:15
-                            </button>
-                            <button
-                              type="button"
-                              className="btn btn-sm btn-outline-warning text-dark py-0 px-2 small fw-semibold"
-                              onClick={() => setRaData({ ...raData, heure: 'Toute la journée' })}
-                              title="S'applique à toutes les séances de la journée pour ce groupe/professeur"
-                            >
-                              ☀️ Toute la journée
-                            </button>
-                          </div>
-                          <small className="text-muted d-block mt-1" style={{ fontSize: '0.75rem' }}>
-                            💡 Choisissez la séance exacte (ex: 14:00-15:30) pour ne pas marquer les autres séances de la journée, ou cliquez sur <strong>Toute la journée</strong>.
-                          </small>
                         </div>
                         <div className="mb-4">
                           <input type="text" className="dash-input w-100" placeholder="Motif ou Durée du retard" value={raData.motif} onChange={e=>setRaData({...raData, motif: e.target.value})} required />

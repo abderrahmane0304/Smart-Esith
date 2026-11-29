@@ -307,7 +307,8 @@ def parse_time_range(range_str):
 def match_alert_to_session(alert_record, course, is_retard=False):
     """Détermine avec précision si une alerte d'absence ou de retard correspond
     à une séance de cours spécifique (vérification date, professeur, groupe ET horaire).
-    Évite qu'une alerte sur une seule séance ne contamine toutes les autres séances de la journée.
+    Évite qu'une alerte sur une seule séance ne contamine toutes les autres séances de la journée,
+    tout en appliquant l'alerte à TOUTES les séances du professeur si 'Toute la journée' ou 'Tous les groupes' est choisi.
     """
     if not alert_record or not course:
         return False
@@ -325,10 +326,22 @@ def match_alert_to_session(alert_record, course, is_retard=False):
         if a_prof != c_prof and (a_prof not in c_prof) and (c_prof not in a_prof):
             return False
 
-    # 3. Correspondance de groupe (si spécifié dans l'alerte)
+    # 3. Correspondance d'horaire / séance
+    alert_heure = clean(getattr(alert_record, 'heure_prevue' if is_retard else 'heure', None))
+    a_start, a_end = parse_time_range(alert_heure) if alert_heure else (None, None)
+    is_all_day = (a_start == 'all') or not alert_heure
+
+    # 4. Correspondance de groupe (si spécifié dans l'alerte)
     a_grp = clean(getattr(alert_record, 'groupe', None)).upper()
     c_grp = clean(getattr(course, 'groupe', None)).upper()
-    if a_grp and a_grp not in ('TOUS', 'ALL'):
+    is_all_groups = not a_grp or a_grp in ('TOUS', 'ALL') or ('TOUS' in a_grp) or ('ALL' in a_grp)
+
+    # Si l'alerte concerne un professeur et s'applique à toute la journée ou à tous les groupes :
+    # elle s'applique directement à TOUTES les séances de ce professeur à cette date
+    if a_prof and (is_all_day or is_all_groups):
+        return True
+
+    if not is_all_groups:
         if not c_grp:
             return False
         c_tokens = set(re.findall(r'[A-Za-z0-9_.-]+', c_grp))
@@ -338,14 +351,7 @@ def match_alert_to_session(alert_record, course, is_retard=False):
         if not grp_matched:
             return False
 
-    # 4. Correspondance d'horaire / séance
-    alert_heure = clean(getattr(alert_record, 'heure_prevue' if is_retard else 'heure', None))
-    if not alert_heure:
-        # Si aucune heure n'a été spécifiée dans l'alerte, elle couvre la journée pour ce groupe
-        return True
-
-    a_start, a_end = parse_time_range(alert_heure)
-    if a_start == 'all':
+    if is_all_day:
         return True
 
     c_start = parse_time_minutes(course.hd)
@@ -2264,6 +2270,135 @@ def get_salles_groupe():
     return jsonify(sorted(salles))
 
 
+@app.route('/api/dashboard/seances-prof', methods=['GET'])
+def get_seances_prof():
+    """Retourne les séances de cours d'un professeur à une date ou sur une période donnée
+    pour l'auto-remplissage du groupe et de l'horaire dans le formulaire de déclaration.
+    """
+    db = get_db()
+    prof = clean(request.args.get('prof', ''))
+    raw_date = request.args.get('date', '')
+    raw_date_fin = request.args.get('date_fin', '')
+    heure = clean(request.args.get('heure', ''))
+
+    if not prof:
+        return jsonify({
+            "prof": "",
+            "total_seances": 0,
+            "seances": [],
+            "groupes": [],
+            "suggested_groupe": "",
+            "suggested_heure": "",
+            "is_multi_day": False
+        })
+
+    prof_lower = prof.lower()
+    norm_start = normalize_date(raw_date) if raw_date else None
+    norm_end = normalize_date(raw_date_fin) if raw_date_fin else None
+
+    d_start = parse_date(norm_start) if norm_start else None
+    d_end = parse_date(norm_end) if norm_end else None
+
+    all_courses = db.query(Cours).all()
+    matching_courses = []
+
+    for c in all_courses:
+        c_prof = clean(c.prof).lower()
+        if not c_prof or (c_prof != prof_lower and prof_lower not in c_prof and c_prof not in prof_lower):
+            continue
+
+        c_d = parse_date(normalize_date(c.date))
+        if not c_d:
+            continue
+
+        if d_start and d_end and d_end > d_start:
+            if d_start <= c_d <= d_end:
+                matching_courses.append((c_d, c))
+        elif d_start:
+            if c_d == d_start:
+                matching_courses.append((c_d, c))
+        else:
+            matching_courses.append((c_d, c))
+
+    matching_courses.sort(key=lambda x: (x[0], clean(x[1].hd)))
+
+    seances_list = []
+    groupes_set = set()
+    for d, c in matching_courses:
+        g = clean(c.groupe)
+        if g:
+            groupes_set.add(g)
+        seances_list.append({
+            "id": c.id,
+            "date": clean(c.date),
+            "date_iso": d.isoformat(),
+            "day_name": JOURS_FR.get(d.weekday(), ""),
+            "hd": clean(c.hd),
+            "hf": clean(c.hf),
+            "horaire": fmt_h(c.hd, c.hf),
+            "groupe": g,
+            "module": clean(c.module),
+            "salle": clean(c.salle),
+            "Cycle": clean(c.Cycle)
+        })
+
+    unique_groupes = sorted(list(groupes_set))
+    is_multi_day = bool(d_start and d_end and d_end > d_start)
+    is_all_day_req = bool(heure and any(k in heure.lower() for k in ('toute', 'journee', 'journée', 'all')))
+
+    suggested_groupe = ""
+    suggested_heure = ""
+
+    if is_multi_day:
+        suggested_heure = "Toute la journée"
+        suggested_groupe = "Tous les groupes"
+    elif is_all_day_req:
+        suggested_heure = "Toute la journée"
+        suggested_groupe = "Tous les groupes" if len(unique_groupes) != 1 else unique_groupes[0]
+    elif heure and seances_list:
+        h_start, h_end = parse_time_range(heure)
+        matched_s = None
+        for s in seances_list:
+            c_s = parse_time_minutes(s['hd'])
+            c_e = parse_time_minutes(s['hf'])
+            if c_s is not None:
+                if c_e is None:
+                    c_e = c_s + 90
+                if h_start is not None:
+                    if h_end is not None:
+                        if (c_s < h_end) and (c_e > h_start):
+                            matched_s = s
+                            break
+                    else:
+                        if (c_s <= h_start < c_e) or abs(c_s - h_start) <= 20:
+                            matched_s = s
+                            break
+            if s['horaire'] == heure or s['hd'] == heure:
+                matched_s = s
+                break
+
+        if matched_s:
+            suggested_groupe = matched_s['groupe']
+            suggested_heure = matched_s['horaire']
+        elif unique_groupes:
+            suggested_groupe = unique_groupes[0]
+    elif len(seances_list) == 1:
+        suggested_groupe = seances_list[0]['groupe']
+        suggested_heure = seances_list[0]['horaire']
+    elif unique_groupes and len(unique_groupes) == 1:
+        suggested_groupe = unique_groupes[0]
+
+    return jsonify({
+        "prof": prof,
+        "total_seances": len(seances_list),
+        "seances": seances_list,
+        "groupes": unique_groupes,
+        "suggested_groupe": suggested_groupe,
+        "suggested_heure": suggested_heure,
+        "is_multi_day": is_multi_day
+    })
+
+
 # -----------------
 # Event Routes
 # -----------------
@@ -2656,19 +2791,33 @@ def declare_retard_absence(current_user):
     data = request.get_json(silent=True) or {}
     groupe = clean(data.get('groupe'))
     typ = clean(data.get('type')).upper()
-    if not groupe or typ not in ('ABSENCE', 'RETARD'):
-        return jsonify({"error": "Type (ABSENCE/RETARD) et groupe obligatoires"}), 400
-    db = get_db()
-    cleanup_expired_records(db)
-    
+    prof = clean(data.get('prof'))
+    motif = clean(data.get('motif'))
+
     raw_date = data.get('date_debut') or data.get('date')
     date_val = normalize_date(raw_date) if raw_date else today_str()
     raw_date_fin = data.get('date_fin')
     date_fin_val = normalize_date(raw_date_fin) if raw_date_fin else None
-    
-    heure = normalize_time(data.get('heure')) or clean(data.get('heure'))
-    prof = clean(data.get('prof'))
-    motif = clean(data.get('motif'))
+
+    raw_heure = clean(data.get('heure'))
+    is_all_day = bool(raw_heure and any(k in raw_heure.lower() for k in ('toute', 'journee', 'journée', 'all')))
+    is_multi_day = bool(date_fin_val and date_fin_val != date_val)
+
+    if is_all_day:
+        heure = "Toute la journée"
+    elif is_multi_day and not raw_heure:
+        heure = "Toute la journée"
+    else:
+        heure = normalize_time(raw_heure) or raw_heure
+
+    # Si toute la journée ou plusieurs jours pour un prof et groupe non précisé ou générique
+    if prof and (is_all_day or is_multi_day) and not groupe:
+        groupe = "Tous les groupes"
+
+    if not groupe or typ not in ('ABSENCE', 'RETARD'):
+        return jsonify({"error": "Type (ABSENCE/RETARD) et groupe obligatoires"}), 400
+    db = get_db()
+    cleanup_expired_records(db)
     
     if typ == 'ABSENCE':
         d_start = parse_date(date_val)
