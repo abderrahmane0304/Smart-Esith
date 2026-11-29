@@ -22,6 +22,7 @@ const DashboardHome = () => {
   const [eventListKey, setEventListKey] = useState(0);
   const [activeAlertes, setActiveAlertes] = useState({ retards: [], absences: [], salles: [] });
   const [selectedAlertDate, setSelectedAlertDate] = useState('');
+  const [selectedAlertProf, setSelectedAlertProf] = useState('');
   const [alertScope, setAlertScope] = useState('week'); // 'week' ou 'all'
 
   const JOURS_FR_JS = ['Dimanche', 'Lundi', 'Mardi', 'Mercredi', 'Jeudi', 'Vendredi', 'Samedi'];
@@ -326,10 +327,28 @@ const DashboardHome = () => {
     return normDateStr(itemDate) === normDateStr(selectedAlertDate);
   };
 
+  const matchesSelectedProf = (itemProf) => {
+    if (!selectedAlertProf) return true;
+    return String(itemProf || '').trim().toLowerCase() === selectedAlertProf.trim().toLowerCase();
+  };
+
   const matchesAlertFilter = (item) => {
     if (!item) return false;
-    return matchesSelectedFiliere(item.groupe) && matchesSelectedDate(item.date);
+    return matchesSelectedFiliere(item.groupe) && matchesSelectedDate(item.date) && matchesSelectedProf(item.prof);
   };
+
+  const availableAlertProfs = React.useMemo(() => {
+    const profMap = new Map();
+    [...activeAlertes.absences, ...activeAlertes.retards].forEach(item => {
+      if (item.prof) {
+        const pName = String(item.prof).trim();
+        profMap.set(pName, (profMap.get(pName) || 0) + 1);
+      }
+    });
+    return Array.from(profMap.entries())
+      .map(([prof, count]) => ({ prof, count }))
+      .sort((a, b) => a.prof.localeCompare(b.prof));
+  }, [activeAlertes]);
 
   const availableAlertDates = React.useMemo(() => {
     const datesMap = new Map();
@@ -449,18 +468,29 @@ const DashboardHome = () => {
       const isAllDay = Boolean(currentHeure && /toute|journee|journée|all/i.test(currentHeure));
 
       if (isMulti) {
+        const autoGrp = list.length > 0 && list.every(s => s.groupe === list[0].groupe)
+          ? list[0].groupe
+          : 'Tous les groupes';
         setRaData(prev => ({
           ...prev,
-          groupe: prev.groupe && prev.groupe !== '__custom__' && prev.groupe !== 'Tous les groupes' ? prev.groupe : 'Tous les groupes',
-          heure: prev.heure || 'Toute la journée'
+          groupe: autoGrp,
+          heure: 'Toute la journée'
         }));
-        setAutoFilledInfo(`Période multi-jours : s'applique à toutes les séances (${list.length} séance(s) trouvée(s))`);
+        setAutoFilledInfo(
+          list.length > 0
+            ? `Période multi-jours : s'applique aux ${list.length} séance(s) programmée(s)`
+            : `Aucune séance programmée pour ${prof} sur cette période`
+        );
       } else if (isAllDay) {
         setRaData(prev => ({
           ...prev,
           groupe: data.suggested_groupe || 'Tous les groupes'
         }));
-        setAutoFilledInfo(`Toute la journée : s'applique à toutes les séances du professeur (${list.length} séance(s) trouvée(s))`);
+        setAutoFilledInfo(
+          list.length > 0
+            ? `Toute la journée : s'applique aux ${list.length} séance(s) programmée(s)`
+            : `Aucune séance programmée pour ${prof} à cette date`
+        );
       } else if (data.suggested_groupe) {
         setRaData(prev => ({
           ...prev,
@@ -473,6 +503,7 @@ const DashboardHome = () => {
           setAutoFilledInfo(`Séance de ${data.suggested_heure} : groupe ${data.suggested_groupe}`);
         }
       } else if (list.length === 0) {
+        setRaData(prev => ({ ...prev, groupe: '' }));
         setAutoFilledInfo('');
       }
     } catch (err) {
@@ -576,23 +607,35 @@ const DashboardHome = () => {
         date: raData.date_debut
       };
       const res = await apiClient.post('/declare-retard-absence', payload);
+      const nbSeancesMsg = res.data?.nb_seances ? ` (${res.data.nb_seances} séance(s))` : '';
       let successMsg = '';
       if (raData.type === 'ABSENCE') {
         if (raData.date_fin && raData.date_fin !== raData.date_debut) {
-          successMsg = `Absence (${raData.prof || 'Professeur'}) déclarée pour toutes les séances (${res.data?.periode || `du ${raData.date_debut} au ${raData.date_fin}`})`;
+          successMsg = `Absence (${raData.prof || 'Professeur'}) déclarée pour les séances programmées (${res.data?.periode || `du ${raData.date_debut} au ${raData.date_fin}`})${nbSeancesMsg}`;
         } else if (isAllDay) {
-          successMsg = `Absence (${raData.prof || 'Professeur'}) déclarée pour toute la journée du ${raData.date_debut} (toutes les séances)`;
+          successMsg = `Absence (${raData.prof || 'Professeur'}) déclarée pour toute la journée du ${raData.date_debut}${nbSeancesMsg}`;
         } else {
           successMsg = `Absence (${raData.prof || 'Professeur'}) déclarée pour le groupe ${finalGroupe} (${raData.date_debut})`;
         }
       } else {
         if (isAllDay) {
-          successMsg = `Retard (${raData.prof || 'Professeur'}) déclaré pour toute la journée du ${raData.date_debut} (toutes les séances)`;
+          successMsg = `Retard (${raData.prof || 'Professeur'}) déclaré pour toute la journée du ${raData.date_debut}${nbSeancesMsg}`;
         } else {
           successMsg = `Retard (${raData.prof || 'Professeur'}) déclaré pour le groupe ${finalGroupe} (${raData.date_debut})`;
         }
       }
       showNotification(successMsg, 'success');
+
+      // Bascule automatiquement vers '30 derniers jours' si la date déclarée est antérieure à cette semaine
+      const nowD = new Date();
+      const dayOfWeek = (nowD.getDay() + 6) % 7;
+      const currentMonday = new Date(nowD.getFullYear(), nowD.getMonth(), nowD.getDate() - dayOfWeek);
+      const declaredEnd = raData.date_fin ? new Date(`${raData.date_fin}T00:00:00`) : new Date(`${raData.date_debut}T00:00:00`);
+      const nextScope = (!isNaN(declaredEnd.getTime()) && declaredEnd < currentMonday) ? 'all' : alertScope;
+      if (nextScope !== alertScope) {
+        setAlertScope(nextScope);
+      }
+
       setRaData({
         type: raData.type,
         prof: '',
@@ -604,7 +647,7 @@ const DashboardHome = () => {
       });
       setProfSeances([]);
       setAutoFilledInfo('');
-      fetchAlertes();
+      fetchAlertes(nextScope);
       fetchAttendance(attendanceSearch, selectedFiliere);
     } catch (err) {
       console.error(err);
@@ -1274,11 +1317,18 @@ const DashboardHome = () => {
                                 value={raData.date_debut}
                                 onChange={e => {
                                   const val = e.target.value;
-                                  setRaData(prev => ({
-                                    ...prev,
-                                    date_debut: val,
-                                    date_fin: prev.date_fin && prev.date_fin < val ? val : prev.date_fin
-                                  }));
+                                  setRaCustomGroup(false);
+                                  setRaData(prev => {
+                                    const nextEnd = prev.date_fin && prev.date_fin < val ? val : prev.date_fin;
+                                    const stillMulti = Boolean(nextEnd && nextEnd > val);
+                                    return {
+                                      ...prev,
+                                      date_debut: val,
+                                      date_fin: nextEnd,
+                                      heure: stillMulti ? 'Toute la journée' : '',
+                                      groupe: stillMulti ? 'Tous les groupes' : ''
+                                    };
+                                  });
                                 }}
                               />
                             </div>
@@ -1291,13 +1341,23 @@ const DashboardHome = () => {
                                 className="dash-input w-100 form-control"
                                 min={raData.date_debut}
                                 value={raData.date_fin}
-                                onChange={e => setRaData({ ...raData, date_fin: e.target.value })}
+                                onChange={e => {
+                                  const val = e.target.value;
+                                  setRaCustomGroup(false);
+                                  const isNowMulti = Boolean(val && val > raData.date_debut);
+                                  setRaData(prev => ({
+                                    ...prev,
+                                    date_fin: val,
+                                    heure: isNowMulti ? 'Toute la journée' : '',
+                                    groupe: isNowMulti ? 'Tous les groupes' : ''
+                                  }));
+                                }}
                                 placeholder="Identique au début si 1 jour"
                               />
                             </div>
                             <div className="col-12">
                               <small className="text-muted" style={{ fontSize: '0.74rem' }}>
-                                ℹ️ Si l'absence dure plusieurs jours, renseignez la date de fin. L'absence sera enregistrée pour chaque jour de la période (du lundi au samedi).
+                                ℹ️ Si l'absence dure plusieurs jours, renseignez la date de fin. L'absence sera appliquée uniquement aux séances programmées du professeur sur cette période.
                               </small>
                             </div>
                           </div>
@@ -1309,7 +1369,11 @@ const DashboardHome = () => {
                               className="dash-input w-100 form-control"
                               required
                               value={raData.date_debut}
-                              onChange={e => setRaData({ ...raData, date_debut: e.target.value })}
+                              onChange={e => {
+                                const val = e.target.value;
+                                setRaCustomGroup(false);
+                                setRaData(prev => ({ ...prev, date_debut: val, heure: '', groupe: '' }));
+                              }}
                             />
                           </div>
                         )}
@@ -1345,7 +1409,14 @@ const DashboardHome = () => {
                               value={raData.prof}
                               onChange={e => {
                                 const newProf = e.target.value;
-                                setRaData(prev => ({ ...prev, prof: newProf }));
+                                const isMulti = Boolean(raData.date_fin && raData.date_fin > raData.date_debut);
+                                setRaCustomGroup(false);
+                                setRaData(prev => ({
+                                  ...prev,
+                                  prof: newProf,
+                                  heure: isMulti ? 'Toute la journée' : '',
+                                  groupe: isMulti ? 'Tous les groupes' : ''
+                                }));
                               }}
                             >
                               <option value="">Sélectionner un professeur ({activePeriod.professors.length} programmés)</option>
@@ -1371,6 +1442,12 @@ const DashboardHome = () => {
                             <div className="text-muted small py-1 mb-2 d-flex align-items-center gap-1">
                               <span className="spinner-border spinner-border-sm text-primary" role="status"></span>
                               <span>Recherche des séances programmées du professeur...</span>
+                            </div>
+                          )}
+
+                          {!profSeancesLoading && raData.prof && raData.date_debut && profSeances.length === 0 && (
+                            <div className="p-2 mb-2 rounded border border-warning small" style={{ backgroundColor: '#fffbeb', color: '#92400e', fontSize: '0.78rem' }}>
+                              ℹ️ <strong>Aucune séance programmée</strong> pour Prof. {raData.prof} {raData.date_fin && raData.date_fin > raData.date_debut ? `entre le ${formatDateWithDay(raData.date_debut)} et le ${formatDateWithDay(raData.date_fin)}` : `le ${formatDateWithDay(raData.date_debut)}`}.
                             </div>
                           )}
 
@@ -1402,12 +1479,15 @@ const DashboardHome = () => {
                                           style={{ fontSize: '0.7rem', fontWeight: 600 }}
                                           onClick={() => {
                                             setRaCustomGroup(false);
+                                            const dayGrpVal = dayGroup.seances.every(s => s.groupe === dayGroup.seances[0].groupe)
+                                              ? dayGroup.seances[0].groupe
+                                              : 'Tous les groupes';
                                             setRaData(prev => ({
                                               ...prev,
                                               date_debut: dayGroup.dateIso || prev.date_debut,
                                               date_fin: '',
                                               heure: 'Toute la journée',
-                                              groupe: 'Tous les groupes'
+                                              groupe: dayGrpVal
                                             }));
                                             setAutoFilledInfo(`Toute la journée du ${dayGroup.dayName ? `${dayGroup.dayName} ` : ''}${dayGroup.date} (${dayGroup.seances.length} séance(s))`);
                                           }}
@@ -1762,27 +1842,38 @@ const DashboardHome = () => {
                           <div className="btn-group btn-group-sm" role="group">
                             <button
                               type="button"
-                              className={`btn ${alertScope === 'week' ? 'btn-primary' : 'btn-outline-primary'}`}
-                              onClick={() => { setAlertScope('week'); fetchAlertes('week'); }}
+                              className="btn btn-sm"
+                              style={alertScope === 'week'
+                                ? { backgroundColor: '#0B4F6C', color: '#ffffff', border: '1px solid #0B4F6C', fontWeight: 700 }
+                                : { backgroundColor: '#ffffff', color: '#0B4F6C', border: '1px solid #0B4F6C', fontWeight: 600 }}
+                              onClick={() => { setAlertScope('week'); setSelectedAlertDate(''); fetchAlertes('week'); }}
                             >
                               📅 Semaine en cours
                             </button>
                             <button
                               type="button"
-                              className={`btn ${alertScope === 'all' ? 'btn-primary' : 'btn-outline-primary'}`}
+                              className="btn btn-sm"
+                              style={alertScope === 'all'
+                                ? { backgroundColor: '#0B4F6C', color: '#ffffff', border: '1px solid #0B4F6C', fontWeight: 700 }
+                                : { backgroundColor: '#ffffff', color: '#0B4F6C', border: '1px solid #0B4F6C', fontWeight: 600 }}
                               onClick={() => { setAlertScope('all'); fetchAlertes('all'); }}
                               title="Afficher les alertes jusqu'à un mois en arrière pour vérifier ou réclamer les jours passés"
                             >
                               🗓️ 30 derniers jours
                             </button>
                           </div>
-                          <button type="button" className="btn btn-sm btn-outline-secondary" onClick={() => fetchAlertes()}>
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            style={{ backgroundColor: '#c3d601', color: '#0B4F6C', border: '1px solid #a4b301', fontWeight: 700 }}
+                            onClick={() => fetchAlertes()}
+                          >
                             🔄 Rafraîchir
                           </button>
                         </div>
                       </div>
 
-                      {/* Barre de filtres combinés : Filière & Date exacte */}
+                      {/* Barre de filtres combinés : Filière, Professeur & Date exacte */}
                       <div className="d-flex align-items-center gap-3 mb-4 p-3 bg-light rounded border flex-wrap">
                         {/* Filtre par filière */}
                         <div className="d-flex align-items-center gap-2 flex-wrap">
@@ -1790,7 +1881,7 @@ const DashboardHome = () => {
                           {activePeriod.active && (activePeriod.filieres?.length > 0 || Object.keys(activePeriod.filieres_by_cycle || {}).length > 0) ? (
                             <select
                               className="form-select form-select-sm"
-                              style={{ minWidth: '180px', maxWidth: '300px' }}
+                              style={{ minWidth: '170px', maxWidth: '250px' }}
                               value={selectedFiliere}
                               onChange={e => setSelectedFiliere(e.target.value)}
                             >
@@ -1825,12 +1916,30 @@ const DashboardHome = () => {
                           )}
                         </div>
 
+                        {/* Filtre par professeur */}
+                        <div className="d-flex align-items-center gap-2 flex-wrap">
+                          <span className="small fw-bold text-muted">👤 Professeur :</span>
+                          <select
+                            className="form-select form-select-sm"
+                            style={{ minWidth: '170px', maxWidth: '260px' }}
+                            value={selectedAlertProf}
+                            onChange={e => setSelectedAlertProf(e.target.value)}
+                          >
+                            <option value="">Tous les profs ({availableAlertProfs.length})</option>
+                            {availableAlertProfs.map(item => (
+                              <option key={item.prof} value={item.prof}>
+                                {item.prof} ({item.count})
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+
                         {/* Filtre par date exacte */}
                         <div className="d-flex align-items-center gap-2 flex-wrap">
                           <span className="small fw-bold text-muted">📅 Date exacte :</span>
                           <select
                             className="form-select form-select-sm"
-                            style={{ minWidth: '200px', maxWidth: '320px' }}
+                            style={{ minWidth: '180px', maxWidth: '280px' }}
                             value={selectedAlertDate}
                             onChange={e => setSelectedAlertDate(e.target.value)}
                           >
@@ -1844,11 +1953,11 @@ const DashboardHome = () => {
                         </div>
 
                         {/* Bouton Réinitialiser */}
-                        {(selectedFiliere || selectedAlertDate) && (
+                        {(selectedFiliere || selectedAlertDate || selectedAlertProf) && (
                           <button
                             type="button"
                             className="btn btn-sm btn-outline-secondary"
-                            onClick={() => { setSelectedFiliere(''); setSelectedAlertDate(''); }}
+                            onClick={() => { setSelectedFiliere(''); setSelectedAlertDate(''); setSelectedAlertProf(''); }}
                           >
                             ✕ Réinitialiser filtres
                           </button>
@@ -1861,6 +1970,11 @@ const DashboardHome = () => {
                               {selectedFiliere.startsWith('CYCLE:')
                                 ? `Cycle : ${selectedFiliere.split(':')[1]}`
                                 : `Filière : ${selectedFiliere}`}
+                            </span>
+                          )}
+                          {selectedAlertProf && (
+                            <span className="badge bg-dark">
+                              👤 {selectedAlertProf}
                             </span>
                           )}
                           {selectedAlertDate && (

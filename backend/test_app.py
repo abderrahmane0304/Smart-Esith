@@ -1322,6 +1322,7 @@ def test_exact_date_formatting_and_scope(client):
 
         assert date_map['26/11/2026']['day_name'] == "Jeudi"
         assert date_map['26/11/2026']['date_formatted'] == "Jeudi 26/11/2026"
+        assert date_map['26/11/2026']['is_multi_day'] is True
 
         # Test filtre par date précise
         res_filtered = client.get('/api/absences?date=25/11/2026')
@@ -1335,6 +1336,99 @@ def test_exact_date_formatting_and_scope(client):
         db.query(Absence).filter_by(prof=test_prof).delete()
         db.commit()
         db.close()
+
+
+def test_multiday_declaration_expands_only_scheduled_sessions(client):
+    """Vérifie qu'une déclaration multi-jours / Toute la journée pour un professeur :
+    1. S'applique UNIQUEMENT aux séances programmées (sans créer de fausses absences sur les jours sans cours)
+    2. Enregistre les groupes et horaires exacts de chaque séance au lieu d'un 'Tous les groupes' générique
+    3. Permet de retrouver les dates antérieures via scope=all
+    4. Permet de supprimer toute la période d'un seul coup via ?delete_all=true
+    5. Refuse de créer de fausses absences sur un jour importé où ce professeur n'a aucun cours.
+    """
+    from app import Absence, Cours, SessionLocal
+    db = SessionLocal()
+    test_prof = "__PROF_SESSIONS_EXACTES__"
+    other_prof = "__PROF_AUTRE_JOUR__"
+
+    login_res = client.post('/api/auth/login', json={"username": "admin", "password": "admin2024"})
+    assert login_res.status_code == 200
+    auth_header = {"Authorization": f"Bearer {login_res.get_json()['token']}"}
+
+    db.query(Cours).filter(Cours.prof.in_([test_prof, other_prof])).delete()
+    db.query(Absence).filter_by(prof=test_prof).delete()
+    db.commit()
+
+    try:
+        # Le prof a cours UNIQUEMENT Lundi 16/11 et Vendredi 20/11 (PAS de cours Mercredi 18/11 ni Jeudi 19/11)
+        c1 = Cours(date="16/11/2026", hd="08:30", hf="10:00", prof=test_prof, groupe="GPH3G1", module="Maths", salle="D2", Cycle="Licence")
+        c2 = Cours(date="16/11/2026", hd="10:15", hf="11:45", prof=test_prof, groupe="GPH3G2", module="Maths", salle="D2", Cycle="Licence")
+        c3 = Cours(date="20/11/2026", hd="08:30", hf="10:00", prof=test_prof, groupe="GPT3G2", module="Maths", salle="D10", Cycle="Licence")
+        # Un autre prof a cours le 18/11/2026 -> prouve que le planning du 18/11 est bien importé
+        c_other = Cours(date="18/11/2026", hd="14:00", hf="15:30", prof=other_prof, groupe="GCL1G1", module="Chimie", salle="A1", Cycle="Licence")
+        db.add_all([c1, c2, c3, c_other])
+        db.commit()
+
+        # 1. Déclaration multi-jours Du 16/11/2026 au 20/11/2026 (Toute la journée)
+        res_dec = client.post('/api/declare-retard-absence', json={
+            "type": "ABSENCE",
+            "prof": test_prof,
+            "groupe": "Tous les groupes",
+            "heure": "Toute la journée",
+            "motif": "Congé",
+            "date_debut": "2026-11-16",
+            "date_fin": "2026-11-20"
+        }, headers=auth_header)
+        assert res_dec.status_code == 200
+        dec_json = res_dec.get_json()
+        assert dec_json['mode'] == 'seances_programmees'
+        assert dec_json['nb_seances'] == 3
+        assert dec_json['nb_jours'] == 2
+
+        # Vérifie via GET /api/absences?scope=all
+        res_all = client.get('/api/absences?scope=all')
+        assert res_all.status_code == 200
+        items = [a for a in res_all.get_json() if a['prof'] == test_prof]
+        assert len(items) == 3
+
+        # Aucun enregistrement fantôme le 17/11, 18/11 ou 19/11 !
+        assert {i['date'] for i in items} == {"16/11/2026", "20/11/2026"}
+        assert {(i['date'], i['groupe'], i['heure']) for i in items} == {
+            ("16/11/2026", "GPH3G1", "08:30-10:00"),
+            ("16/11/2026", "GPH3G2", "10:15-11:45"),
+            ("20/11/2026", "GPT3G2", "08:30-10:00"),
+        }
+        for i in items:
+            assert i['is_multi_day'] is True
+            assert i['periode_debut'] == "16/11/2026"
+            assert i['date_fin'] == "20/11/2026"
+
+        # 2. Tentative sur le 18/11 uniquement (jour importé sans séance pour ce prof) -> refus 400
+        res_empty = client.post('/api/declare-retard-absence', json={
+            "type": "ABSENCE",
+            "prof": test_prof,
+            "groupe": "Tous les groupes",
+            "heure": "Toute la journée",
+            "motif": "Test vide",
+            "date_debut": "2026-11-18"
+        }, headers=auth_header)
+        assert res_empty.status_code == 400
+        assert "Aucune séance programmée" in res_empty.get_json().get('error', '')
+
+        # 3. Suppression de toute la période depuis le dernier jour (20/11) malgré groupes distincts
+        last_day_item = next(i for i in items if i['date'] == '20/11/2026')
+        res_del = client.delete(f"/api/absences/{last_day_item['id']}?delete_all=true", headers=auth_header)
+        assert res_del.status_code == 200
+
+        res_after_del = client.get('/api/absences?scope=all')
+        assert [a for a in res_after_del.get_json() if a['prof'] == test_prof] == []
+
+    finally:
+        db.query(Cours).filter(Cours.prof.in_([test_prof, other_prof])).delete()
+        db.query(Absence).filter_by(prof=test_prof).delete()
+        db.commit()
+        db.close()
+
 
 
 

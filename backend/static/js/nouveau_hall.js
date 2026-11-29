@@ -805,9 +805,24 @@ function getAlert(c) {
         salleContent = `${oldS} S. ${esc(change.nouvelle_salle)}`;
     }
 
-    const retard = (allData.retards || []).find(x => matchesGroup(x.groupe) && matchesTime(x.heure));
+    const matchesAlertTarget = (x) => {
+        if (!x) return false;
+        const xProf = norm(x.prof);
+        const cProf = norm(c.prof);
+        const isAllGrp = !x.groupe || /tous|toutes|all/i.test(String(x.groupe));
+        if (xProf && cProf) {
+            const profOk = (xProf === cProf || (xProf.length >= 3 && cProf.includes(xProf)) || (cProf.length >= 3 && xProf.includes(cProf)));
+            if (!profOk) return false;
+            if (isAllGrp) return true;
+        } else if (isAllGrp) {
+            return false;
+        }
+        return matchesGroup(x.groupe);
+    };
+
+    const retard = (allData.retards || []).find(x => matchesAlertTarget(x) && matchesTime(x.heure));
     if (retard) alertClass = 'alert-orange';
-    if ((allData.absences || []).find(x => matchesGroup(x.groupe) && matchesTime(x.heure))) alertClass = 'alert-red';
+    if ((allData.absences || []).find(x => matchesAlertTarget(x) && matchesTime(x.heure))) alertClass = 'alert-red';
     return { alertClass, salleContent, retard: (alertClass === 'alert-orange' ? retard : null) };
 }
 

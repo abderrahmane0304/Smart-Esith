@@ -2270,6 +2270,57 @@ def get_salles_groupe():
     return jsonify(sorted(salles))
 
 
+def _find_prof_courses(db, prof, d_start=None, d_end=None):
+    """Retourne les séances programmées d'un professeur (triées par date et horaire,
+    sans doublons exacts). Privilégie la correspondance exacte du nom de professeur."""
+    prof_clean = clean(prof)
+    if not prof_clean:
+        return []
+    prof_lower = prof_clean.lower()
+
+    all_courses = db.query(Cours).all()
+    exact_matches = []
+    partial_matches = []
+
+    for c in all_courses:
+        c_prof = clean(c.prof).lower()
+        if not c_prof:
+            continue
+        is_exact = (c_prof == prof_lower)
+        is_partial = (not is_exact and len(prof_lower) >= 3 and len(c_prof) >= 3
+                      and (prof_lower in c_prof or c_prof in prof_lower))
+        if not is_exact and not is_partial:
+            continue
+
+        c_d = parse_date(normalize_date(c.date))
+        if not c_d:
+            continue
+
+        if d_start and d_end and d_end > d_start:
+            if not (d_start <= c_d <= d_end):
+                continue
+        elif d_start:
+            if c_d != d_start:
+                continue
+
+        if is_exact:
+            exact_matches.append((c_d, c))
+        else:
+            partial_matches.append((c_d, c))
+
+    chosen = exact_matches if exact_matches else partial_matches
+    chosen.sort(key=lambda x: (x[0], parse_time_minutes(x[1].hd) or 0, clean(x[1].hd), clean(x[1].groupe)))
+
+    deduped = []
+    seen = set()
+    for c_d, c in chosen:
+        sig = (c_d.isoformat(), clean(c.hd), clean(c.hf), clean(c.groupe))
+        if sig not in seen:
+            seen.add(sig)
+            deduped.append((c_d, c))
+    return deduped
+
+
 @app.route('/api/dashboard/seances-prof', methods=['GET'])
 def get_seances_prof():
     """Retourne les séances de cours d'un professeur à une date ou sur une période donnée
@@ -2292,35 +2343,13 @@ def get_seances_prof():
             "is_multi_day": False
         })
 
-    prof_lower = prof.lower()
     norm_start = normalize_date(raw_date) if raw_date else None
     norm_end = normalize_date(raw_date_fin) if raw_date_fin else None
 
     d_start = parse_date(norm_start) if norm_start else None
     d_end = parse_date(norm_end) if norm_end else None
 
-    all_courses = db.query(Cours).all()
-    matching_courses = []
-
-    for c in all_courses:
-        c_prof = clean(c.prof).lower()
-        if not c_prof or (c_prof != prof_lower and prof_lower not in c_prof and c_prof not in prof_lower):
-            continue
-
-        c_d = parse_date(normalize_date(c.date))
-        if not c_d:
-            continue
-
-        if d_start and d_end and d_end > d_start:
-            if d_start <= c_d <= d_end:
-                matching_courses.append((c_d, c))
-        elif d_start:
-            if c_d == d_start:
-                matching_courses.append((c_d, c))
-        else:
-            matching_courses.append((c_d, c))
-
-    matching_courses.sort(key=lambda x: (x[0], clean(x[1].hd)))
+    matching_courses = _find_prof_courses(db, prof, d_start, d_end)
 
     seances_list = []
     groupes_set = set()
@@ -2802,6 +2831,7 @@ def declare_retard_absence(current_user):
     raw_heure = clean(data.get('heure'))
     is_all_day = bool(raw_heure and any(k in raw_heure.lower() for k in ('toute', 'journee', 'journée', 'all')))
     is_multi_day = bool(date_fin_val and date_fin_val != date_val)
+    is_all_groups = bool((not groupe) or any(k in groupe.lower() for k in ('tous', 'toutes', 'all')))
 
     if is_all_day:
         heure = "Toute la journée"
@@ -2818,47 +2848,145 @@ def declare_retard_absence(current_user):
         return jsonify({"error": "Type (ABSENCE/RETARD) et groupe obligatoires"}), 400
     db = get_db()
     cleanup_expired_records(db)
-    
+
+    d_start = parse_date(date_val)
+    d_end = parse_date(date_fin_val) if is_multi_day else d_start
+
+    if d_start and d_end and d_end < d_start:
+        return jsonify({"error": "Dates invalides (date de fin antérieure au début)"}), 400
+    if d_start and d_end and (d_end - d_start).days > 90:
+        return jsonify({"error": "La durée de l'absence ne peut dépasser 90 jours"}), 400
+
+    # Helpers d'insertion anti-doublons
+    def add_absence_unique(p_prof, p_grp, p_date, p_date_fin, p_heure, p_motif):
+        existing = db.query(Absence).filter_by(
+            prof=p_prof, groupe=p_grp, date=p_date, heure=p_heure, actif=True
+        ).first()
+        if existing:
+            if p_motif and existing.motif != p_motif:
+                existing.motif = p_motif
+            if p_date_fin and existing.date_fin != p_date_fin:
+                existing.date_fin = p_date_fin
+            return False
+        db.add(Absence(
+            prof=p_prof,
+            groupe=p_grp,
+            date=p_date,
+            date_fin=p_date_fin,
+            heure=p_heure,
+            motif=p_motif
+        ))
+        return True
+
+    def add_retard_unique(p_prof, p_grp, p_date, p_heure, p_duree):
+        existing = db.query(Retard).filter_by(
+            prof=p_prof, groupe=p_grp, date=p_date, heure_prevue=p_heure, actif=True
+        ).first()
+        if existing:
+            if p_duree and existing.duree_retard != p_duree:
+                existing.duree_retard = p_duree
+            return False
+        db.add(Retard(
+            prof=p_prof, groupe=p_grp, date=p_date, heure_prevue=p_heure, duree_retard=p_duree
+        ))
+        return True
+
+    # Application précise sur les séances programmées du professeur quand "Toute la journée",
+    # "Tous les groupes" ou une période multi-jours est sélectionnée
+    should_expand_sessions = bool(prof and (is_all_day or is_all_groups or is_multi_day))
+    if should_expand_sessions and d_start:
+        prof_courses = _find_prof_courses(db, prof, d_start, d_end)
+
+        # Filtrage optionnel si un groupe ou horaire spécifique a aussi été choisi
+        target_courses = []
+        for c_d, c in prof_courses:
+            if not is_all_groups:
+                a_grp_u = groupe.upper()
+                c_grp_u = clean(c.groupe).upper()
+                a_tok = set(re.findall(r'[A-Za-z0-9_.-]+', a_grp_u))
+                c_tok = set(re.findall(r'[A-Za-z0-9_.-]+', c_grp_u))
+                if not ((a_tok & c_tok) or (a_grp_u in c_grp_u) or (c_grp_u in a_grp_u)):
+                    continue
+            if not is_all_day and heure:
+                h_s, h_e = parse_time_range(heure)
+                c_s = parse_time_minutes(c.hd)
+                c_e = parse_time_minutes(c.hf) or ((c_s + 90) if c_s is not None else None)
+                if h_s is not None and c_s is not None:
+                    if h_e is not None:
+                        if not (c_s < h_e and c_e > h_s):
+                            continue
+                    elif not ((c_s <= h_s < c_e) or abs(c_s - h_s) <= 20):
+                        continue
+            target_courses.append((c_d, c))
+
+        if target_courses:
+            created_cnt = 0
+            days_set = set()
+            p_end_str = date_fin_val if is_multi_day else None
+            for c_d, c in target_courses:
+                c_date_str = normalize_date(c.date) or c_d.strftime('%d/%m/%Y')
+                c_grp = clean(c.groupe) or groupe
+                c_h = fmt_h(c.hd, c.hf) or heure
+                days_set.add(c_date_str)
+                if typ == 'ABSENCE':
+                    add_absence_unique(prof, c_grp, c_date_str, p_end_str or c_date_str, c_h, motif)
+                    created_cnt += 1
+                else:
+                    add_retard_unique(prof, c_grp, c_date_str, c_h, motif)
+                    created_cnt += 1
+            db.commit()
+            periode_label = f"Du {date_val} au {date_fin_val}" if is_multi_day else date_val
+            log_action(
+                db, current_user,
+                f"Déclaration {typ} (séances programmées)",
+                f"Prof: {prof}, Période: {periode_label}, {created_cnt} séance(s) sur {len(days_set)} jour(s)"
+            )
+            return jsonify({
+                "success": True,
+                "periode": periode_label,
+                "nb_seances": created_cnt,
+                "nb_jours": len(days_set),
+                "mode": "seances_programmees"
+            })
+
+        # Aucune séance trouvée pour ce prof dans la plage demandée :
+        # Si le planning est bien importé pour ces dates ET que ce prof enseigne dans le planning,
+        # prévenir au lieu de créer de fausses absences sur des jours sans cours.
+        if is_all_groups or is_all_day:
+            prof_has_any_courses = len(_find_prof_courses(db, prof)) > 0
+            if prof_has_any_courses:
+                period_has_any_courses = False
+                for c in db.query(Cours).all():
+                    cd = parse_date(normalize_date(c.date))
+                    if cd and d_start <= cd <= (d_end or d_start):
+                        period_has_any_courses = True
+                        break
+                if period_has_any_courses:
+                    return jsonify({
+                        "error": f"Aucune séance programmée pour {prof} sur la période sélectionnée ({date_val}{f' au {date_fin_val}' if is_multi_day else ''})."
+                    }), 400
+
     if typ == 'ABSENCE':
-        d_start = parse_date(date_val)
-        d_end = parse_date(date_fin_val) if date_fin_val else None
-        
-        # Période multi-jours : génère un enregistrement pour chaque jour ouvrable de la plage
+        # Période multi-jours (fallback si planning non encore importé pour cette période)
         if d_start and d_end and d_end > d_start:
-            if (d_end - d_start).days > 90:
-                return jsonify({"error": "La durée de l'absence ne peut dépasser 90 jours"}), 400
             curr = d_start
             count = 0
             while curr <= d_end:
                 if curr.weekday() != 6:  # Exclut le dimanche
                     day_str = curr.strftime('%d/%m/%Y')
-                    db.add(Absence(
-                        prof=prof,
-                        groupe=groupe,
-                        date=day_str,
-                        date_fin=date_fin_val,
-                        heure=heure,
-                        motif=motif
-                    ))
+                    add_absence_unique(prof, groupe, day_str, date_fin_val, heure, motif)
                     count += 1
                 curr += datetime.timedelta(days=1)
             db.commit()
             log_action(db, current_user, "Déclaration ABSENCE (période)", f"Prof: {prof}, Groupe: {groupe}, Du {date_val} au {date_fin_val}, Heure: {heure} ({count} j)")
             return jsonify({"success": True, "periode": f"Du {date_val} au {date_fin_val}", "nb_jours": count})
         else:
-            db.add(Absence(
-                prof=prof,
-                groupe=groupe,
-                date=date_val,
-                date_fin=date_val,
-                heure=heure,
-                motif=motif
-            ))
+            add_absence_unique(prof, groupe, date_val, date_val, heure, motif)
             db.commit()
             log_action(db, current_user, f"Déclaration {typ}", f"Prof: {prof}, Groupe: {groupe}, Date: {date_val}, Heure: {heure}")
             return jsonify({"success": True})
     else:
-        db.add(Retard(prof=prof, groupe=groupe, date=date_val, heure_prevue=heure, duree_retard=motif))
+        add_retard_unique(prof, groupe, date_val, heure, motif)
         db.commit()
         log_action(db, current_user, f"Déclaration {typ}", f"Prof: {prof}, Groupe: {groupe}, Date: {date_val}, Heure: {heure}")
         return jsonify({"success": True})
@@ -2899,18 +3027,26 @@ def changement_salle(current_user):
     return jsonify({"success": True, "seances_modifiees": updated})
 
 
+def _record_time_sort_key(rec):
+    h_raw = getattr(rec, 'heure', None) or getattr(rec, 'heure_prevue', None) or getattr(rec, 'heure_creation', None) or ''
+    m = parse_time_minutes(str(h_raw).split('-')[0].strip()) if h_raw else None
+    return m if m is not None else 0
+
+
 def _active_for_date(db, model):
     """Retourne les déclarations actives.
     Par défaut : semaine courante (du lundi au dimanche).
     Si 'date' est spécifié : retourne les alertes de cette date précise.
-    Si 'scope=all' ou 'scope=month' ou 'scope=history' : retourne toutes les alertes actives des 30 derniers jours.
+    Si 'scope=all' ou 'scope=month' ou 'scope=history' : retourne toutes les alertes actives des 31 derniers jours.
     Si 'date_debut' et 'date_fin' sont spécifiés : filtre par plage de dates.
     """
     cleanup_expired_records(db)
     req_date = request.args.get('date')
     if req_date:
         target_date = normalize_date(req_date)
-        return db.query(model).filter_by(actif=True, date=target_date).all()
+        rows = db.query(model).filter_by(actif=True, date=target_date).all()
+        rows.sort(key=lambda x: (clean(getattr(x, 'prof', '')) or clean(getattr(x, 'groupe', '')), _record_time_sort_key(x)))
+        return rows
 
     req_scope = (request.args.get('scope') or request.args.get('filter') or '').lower()
     req_d_start = request.args.get('date_debut') or request.args.get('start')
@@ -2920,13 +3056,18 @@ def _active_for_date(db, model):
     all_active = db.query(model).filter_by(actif=True).all()
 
     if req_scope in ('all', 'history', 'month', '30d'):
-        cutoff = today - datetime.timedelta(days=30)
+        cutoff = today - datetime.timedelta(days=31)
         filtered = []
         for rec in all_active:
             d_start = parse_date(rec.date)
             if not d_start or d_start >= cutoff:
                 filtered.append(rec)
-        filtered.sort(key=lambda x: (parse_date(x.date) or today, clean(getattr(x, 'prof', '')) or clean(getattr(x, 'groupe', ''))), reverse=True)
+        # Dates les plus récentes en premier, puis par professeur et ordre chronologique des séances
+        filtered.sort(key=lambda x: (
+            -(parse_date(x.date) or today).toordinal(),
+            clean(getattr(x, 'prof', '')) or clean(getattr(x, 'groupe', '')),
+            _record_time_sort_key(x)
+        ))
         return filtered
 
     if req_d_start and req_d_end:
@@ -2938,7 +3079,11 @@ def _active_for_date(db, model):
                 d = parse_date(rec.date)
                 if d and p_start <= d <= p_end:
                     filtered.append(rec)
-            filtered.sort(key=lambda x: (parse_date(x.date) or today, clean(getattr(x, 'prof', '')) or clean(getattr(x, 'groupe', ''))))
+            filtered.sort(key=lambda x: (
+                (parse_date(x.date) or today).toordinal(),
+                clean(getattr(x, 'prof', '')) or clean(getattr(x, 'groupe', '')),
+                _record_time_sort_key(x)
+            ))
             return filtered
 
     current_monday = today - datetime.timedelta(days=today.weekday())
@@ -2947,13 +3092,16 @@ def _active_for_date(db, model):
     week_alerts = []
     for rec in all_active:
         d_start = parse_date(rec.date)
-        d_end = parse_date(getattr(rec, 'date_fin', None)) or d_start
         if not d_start:
             continue
-        if d_start <= current_sunday and d_end >= current_monday:
+        if current_monday <= d_start <= current_sunday:
             week_alerts.append(rec)
 
-    week_alerts.sort(key=lambda x: (parse_date(x.date) or today, clean(getattr(x, 'prof', '')) or clean(getattr(x, 'groupe', ''))))
+    week_alerts.sort(key=lambda x: (
+        (parse_date(x.date) or today).toordinal(),
+        clean(getattr(x, 'prof', '')) or clean(getattr(x, 'groupe', '')),
+        _record_time_sort_key(x)
+    ))
     return week_alerts
 
 
@@ -2962,17 +3110,17 @@ def get_absences():
     db = get_db()
     rows = _active_for_date(db, Absence)
 
-    # Identifie la date de début de chaque période déclarée
-    # En regroupant les absences multi-jours par (prof, heure, date_fin)
-    periode_starts = {}
+    # Identifie les périodes déclarées en regroupant par (prof, date_fin, motif)
+    periode_info = {}
     for a in rows:
         end_d = clean(getattr(a, 'date_fin', None))
-        if end_d and end_d != clean(a.date):
-            key = (clean(a.prof).lower(), clean(a.heure), end_d)
-            d_val = parse_date(a.date)
-            if d_val:
-                if key not in periode_starts or d_val < periode_starts[key]:
-                    periode_starts[key] = d_val
+        d_val = parse_date(a.date)
+        if end_d and d_val:
+            key = (clean(a.prof).lower(), end_d, clean(a.motif))
+            info = periode_info.setdefault(key, {"min_date": d_val, "dates": set()})
+            info["dates"].add(clean(a.date))
+            if d_val < info["min_date"]:
+                info["min_date"] = d_val
 
     results = []
     for a in rows:
@@ -2981,10 +3129,13 @@ def get_absences():
         date_formatted = f"{day_name} {clean(a.date)}" if day_name else clean(a.date)
 
         end_d = clean(getattr(a, 'date_fin', None)) or clean(a.date)
-        key = (clean(a.prof).lower(), clean(a.heure), end_d)
-        is_multi = bool(end_d and end_d != clean(a.date))
-        p_start_obj = periode_starts.get(key)
-        p_start_str = p_start_obj.strftime('%d/%m/%Y') if p_start_obj else clean(a.date)
+        key = (clean(a.prof).lower(), end_d, clean(a.motif))
+        p_info = periode_info.get(key)
+        p_start_str = p_info["min_date"].strftime('%d/%m/%Y') if p_info else clean(a.date)
+        is_multi = bool(
+            (end_d and end_d != clean(a.date))
+            or (p_info and (len(p_info["dates"]) > 1 or p_start_str != end_d))
+        )
 
         results.append({
             "id": a.id,
@@ -3011,8 +3162,10 @@ def delete_absence(current_user, id):
     a = db.query(Absence).filter_by(id=id).first()
     if a:
         delete_all = request.args.get('delete_all', '').lower() in ('true', '1')
-        if delete_all and getattr(a, 'date_fin', None) and a.date_fin != a.date:
-            db.query(Absence).filter_by(prof=a.prof, groupe=a.groupe, date_fin=a.date_fin, actif=True).update({Absence.actif: False})
+        if delete_all and getattr(a, 'date_fin', None):
+            db.query(Absence).filter_by(
+                prof=a.prof, date_fin=a.date_fin, motif=a.motif, actif=True
+            ).update({Absence.actif: False})
         else:
             a.actif = False
         db.commit()
