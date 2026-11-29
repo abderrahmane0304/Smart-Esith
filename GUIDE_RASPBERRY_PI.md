@@ -79,6 +79,11 @@ Dès que vous poussez de nouvelles améliorations sur GitHub, appliquez-les sur 
 bash mettre_a_jour_rpi.sh
 ```
 
+> [!TIP]
+> **Utilisation à distance via Raspberry Pi Connect (`connect.raspberrypi.com`) ou SSH :**
+> Vous pouvez lancer `bash mettre_a_jour_rpi.sh` (ou `bash demarrer_smart_esith_kiosk.sh` / `bash demarrer_smart_esith.sh --bg`) directement depuis le **Remote Shell** sur votre PC. Le serveur et l'écran Kiosk TV démarrent en arrière-plan détachés du shell (`setsid nohup`) : **vous pouvez fermer la fenêtre Remote Shell sans arrêter l'affichage sur la Raspberry Pi**.
+> Les logs serveur sont consultables à tout moment dans `backend/smart_esith.log`.
+
 Cette commande est conçue pour **garantir zéro perte de données** :
 1. **Arrêt sécurisé** des processus en cours (`app.py` et navigateur).
 2. **Sauvegarde instantanée et préservation** de votre base de données locale (`backend/hall_esith_v3.db`) et de toutes les affiches/images uploadées.

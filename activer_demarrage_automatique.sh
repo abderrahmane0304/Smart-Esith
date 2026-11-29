@@ -38,6 +38,10 @@ if command -v raspi-config >/dev/null 2>&1; then
     sudo raspi-config nonint do_boot_behaviour B4 2>/dev/null || true
     sudo raspi-config nonint do_blanking 1 2>/dev/null || true
 fi
+# Permettre aux processus lancés en arrière-plan (Remote Shell / SSH) de survivre après déconnexion
+if command -v loginctl >/dev/null 2>&1; then
+    sudo loginctl enable-linger "${USER:-$(whoami)}" 2>/dev/null || true
+fi
 
 # 4. Empêcher Chromium de demander le mot de passe système (GNOME Keyring / Trousseau)
 echo "🔑 Désactivation de la demande de mot de passe trousseau (Keyring) pour Chromium..."

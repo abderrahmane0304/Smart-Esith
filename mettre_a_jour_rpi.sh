@@ -109,12 +109,12 @@ echo "   🎉 MISE À JOUR TERMINÉE AVEC SUCCÈS SUR LE RASPBERRY  "
 echo "=========================================================="
 echo ""
 
-# 6. Relance automatique de l'affichage
+# 6. Relance automatique en arrière-plan détaché (compatible Remote Shell / SSH / Autostart)
 if [ "$1" = "--no-start" ]; then
     echo "Smart ESITH mis à jour. Vous pouvez le démarrer quand vous voulez avec :"
-    echo "  ./demarrer_smart_esith_kiosk.sh"
+    echo "  bash demarrer_smart_esith_kiosk.sh"
 else
-    echo "🚀 [4/4] Redémarrage en mode Kiosk TV (Hall)..."
+    echo "🚀 [6/6] Redémarrage en mode Kiosk TV (arrière-plan détaché)..."
     sleep 1
-    exec "$SCRIPT_DIR/demarrer_smart_esith_kiosk.sh"
+    bash "$SCRIPT_DIR/demarrer_smart_esith_kiosk.sh"
 fi

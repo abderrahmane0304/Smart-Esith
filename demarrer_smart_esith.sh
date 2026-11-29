@@ -9,11 +9,25 @@ SCRIPT_DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )" >/dev/null 2>&1 && pwd )"
 BACKEND_DIR="$SCRIPT_DIR/backend"
 PORT="${PORT:-5001}"
 URL="http://localhost:${PORT}"
+LOG_FILE="$BACKEND_DIR/smart_esith.log"
 
-# Vérifier si le mode Kiosk plein écran est demandé (--kiosk ou variable KIOSK=1)
+# Analyse des options (--kiosk, --bg / --daemon)
 IS_KIOSK=0
-if [ "$1" = "--kiosk" ] || [ "$KIOSK" = "1" ]; then
-    IS_KIOSK=1
+IS_BG=0
+[ "$KIOSK" = "1" ] && IS_KIOSK=1
+[ "$SMART_ESITH_BG" = "1" ] && IS_BG=1
+
+for arg in "$@"; do
+    case "$arg" in
+        --kiosk) IS_KIOSK=1 ;;
+        --bg|--daemon) IS_BG=1 ;;
+    esac
+done
+
+# Si lancé depuis un Remote Shell (connect.raspberrypi.com / SSH) sans variable graphique,
+# passer automatiquement en mode arrière-plan détaché pour survivre à la fermeture du shell.
+if [ -n "$SSH_CONNECTION" ] || [ -n "$SSH_CLIENT" ] || [ -n "$SSH_TTY" ] || { [ -z "$DISPLAY" ] && [ -z "$WAYLAND_DISPLAY" ]; }; then
+    IS_BG=1
 fi
 
 echo "=========================================================="
@@ -26,11 +40,56 @@ if [ "$IS_KIOSK" -eq 1 ]; then
 else
     echo "Mode affichage : 🌐 Fenêtre standard"
 fi
+if [ "$IS_BG" -eq 1 ]; then
+    echo "Exécution      : 🔒 Arrière-plan détaché (Daemon)"
+fi
 echo "=========================================================="
 echo ""
 
+# Détecter automatiquement la session graphique (Wayland / X11) de la TV même depuis un Remote Shell
+detect_gui_env() {
+    local UID_NUM
+    UID_NUM=$(id -u)
+    export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/${UID_NUM}}"
+    if [ -z "$DBUS_SESSION_BUS_ADDRESS" ] && [ -S "${XDG_RUNTIME_DIR}/bus" ]; then
+        export DBUS_SESSION_BUS_ADDRESS="unix:path=${XDG_RUNTIME_DIR}/bus"
+    fi
+
+    # Wayland (Raspberry Pi OS Bookworm : wayfire / labwc)
+    if [ -z "$WAYLAND_DISPLAY" ] && [ -d "$XDG_RUNTIME_DIR" ]; then
+        for sock in "$XDG_RUNTIME_DIR"/wayland-*; do
+            if [ -S "$sock" ] && [[ "$sock" != *.lock ]]; then
+                export WAYLAND_DISPLAY="$(basename "$sock")"
+                break
+            fi
+        done
+    fi
+
+    # X11 (DISPLAY & XAUTHORITY)
+    if [ -z "$DISPLAY" ]; then
+        for xsock in /tmp/.X11-unix/X*; do
+            if [ -S "$xsock" ]; then
+                export DISPLAY=":$(basename "$xsock" | sed 's/^X//')"
+                break
+            fi
+        done
+    fi
+    if [ -z "$DISPLAY" ] && [ -z "$WAYLAND_DISPLAY" ]; then
+        export DISPLAY=:0
+    fi
+    if [ -z "$XAUTHORITY" ]; then
+        if [ -f "$HOME/.Xauthority" ]; then
+            export XAUTHORITY="$HOME/.Xauthority"
+        elif [ -f "/run/user/${UID_NUM}/gdm/Xauthority" ]; then
+            export XAUTHORITY="/run/user/${UID_NUM}/gdm/Xauthority"
+        fi
+    fi
+}
+
 # Fonction de détection et lancement du navigateur (détaché du terminal)
 launch_browser() {
+    detect_gui_env
+
     local BROWSER_BIN=""
     local BROWSER_TYPE=""
 
@@ -59,11 +118,6 @@ launch_browser() {
         return
     fi
 
-    # S'assurer que DISPLAY / WAYLAND_DISPLAY est défini si lancé en tâche de fond
-    if [ -z "$DISPLAY" ] && [ -z "$WAYLAND_DISPLAY" ]; then
-        export DISPLAY=:0
-    fi
-
     local RUN_PREFIX=""
     if command -v setsid >/dev/null 2>&1; then
         RUN_PREFIX="setsid"
@@ -82,7 +136,7 @@ launch_browser() {
         # 2. Masquer le pointeur de souris au niveau du système si unclutter est installé
         if command -v unclutter >/dev/null 2>&1; then
             pkill -f unclutter 2>/dev/null || true
-            unclutter -idle 0.1 -root >/dev/null 2>&1 &
+            $RUN_PREFIX nohup unclutter -idle 0.1 -root >/dev/null 2>&1 </dev/null &
         fi
 
         if [ "$BROWSER_TYPE" = "chromium" ]; then
@@ -222,22 +276,64 @@ echo "=========================================================="
 echo "💡 Pour arrêter le serveur, fermez cette fenêtre ou faites Ctrl+C."
 echo ""
 
-# 7. Ouverture automatique du navigateur dès que le serveur écoute
-(
+# 7. Démarrage en arrière-plan détaché (--bg / Remote Shell / Kiosk) ou premier plan
+if [ "$IS_BG" -eq 1 ]; then
+    echo "🚀 Lancement du serveur Smart ESITH en arrière-plan (détaché du shell)..."
+    if command -v setsid >/dev/null 2>&1; then
+        setsid nohup "$BACKEND_DIR/venv/bin/python" app.py >"$LOG_FILE" 2>&1 </dev/null &
+    else
+        nohup "$BACKEND_DIR/venv/bin/python" app.py >"$LOG_FILE" 2>&1 </dev/null &
+    fi
+    SERVER_PID=$!
+
+    SERVER_UP=0
     for i in {1..30}; do
         if python3 -c "import socket; s = socket.socket(); s.settimeout(1); s.connect(('127.0.0.1', $PORT)); s.close()" 2>/dev/null; then
+            SERVER_UP=1
             break
+        fi
+        if ! kill -0 "$SERVER_PID" 2>/dev/null; then
+            echo "❌ Le serveur s'est arrêté de façon inattendue. Dernières lignes de $LOG_FILE :"
+            tail -n 20 "$LOG_FILE" 2>/dev/null || true
+            exit 1
         fi
         sleep 1
     done
-    launch_browser
-) &
 
-# 8. Exécution de l'application Smart ESITH (Waitress en production)
-python app.py
-EXIT_CODE=$?
-if [ $EXIT_CODE -ne 0 ]; then
-    echo ""
-    echo "❌ Le serveur s'est arrêté avec une erreur (code $EXIT_CODE)."
-    read -p "Appuyez sur Entrée pour fermer..."
+    if [ "$SERVER_UP" -eq 1 ]; then
+        echo "✅ Serveur actif (PID $SERVER_PID) sur $URL"
+        launch_browser
+        sleep 1
+        echo ""
+        echo "=========================================================="
+        echo "🎉 SMART ESITH DÉMARRÉ EN ARRIÈRE-PLAN !"
+        echo "📄 Logs serveur : $LOG_FILE"
+        echo "🛑 Pour arrêter : bash arreter_smart_esith.sh"
+        echo "💡 Vous pouvez fermer ce Remote Shell sans interrompre l'écran !"
+        echo "=========================================================="
+        exit 0
+    else
+        echo "⚠️  Le serveur met du temps à répondre. Vérifiez : $LOG_FILE"
+        exit 1
+    fi
+else
+    # Ouverture automatique du navigateur dès que le serveur écoute
+    (
+        for i in {1..30}; do
+            if python3 -c "import socket; s = socket.socket(); s.settimeout(1); s.connect(('127.0.0.1', $PORT)); s.close()" 2>/dev/null; then
+                break
+            fi
+            sleep 1
+        done
+        launch_browser
+    ) &
+
+    # 8. Exécution de l'application Smart ESITH (Waitress en production)
+    python app.py
+    EXIT_CODE=$?
+    if [ $EXIT_CODE -ne 0 ]; then
+        echo ""
+        echo "❌ Le serveur s'est arrêté avec une erreur (code $EXIT_CODE)."
+        read -p "Appuyez sur Entrée pour fermer..."
+    fi
 fi
