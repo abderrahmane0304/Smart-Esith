@@ -107,6 +107,24 @@ const DashboardHome = () => {
   const [profSeancesLoading, setProfSeancesLoading] = useState(false);
   const [autoFilledInfo, setAutoFilledInfo] = useState('');
 
+  const seancesByDay = React.useMemo(() => {
+    if (!profSeances || profSeances.length === 0) return [];
+    const map = {};
+    profSeances.forEach(s => {
+      const key = s.date || 'Séances';
+      if (!map[key]) {
+        map[key] = {
+          date: s.date,
+          dayName: s.day_name || '',
+          dateIso: s.date_iso || '',
+          seances: []
+        };
+      }
+      map[key].seances.push(s);
+    });
+    return Object.values(map);
+  }, [profSeances]);
+
   const showNotification = (text, type = 'success') => {
     setMessage(text);
     setMessageType(type);
@@ -417,20 +435,34 @@ const DashboardHome = () => {
     const isAllDay = /toute|journee|journée|all/i.test(heureVal);
     const isMulti = Boolean(raData.date_fin && raData.date_fin > raData.date_debut);
 
+    // Clic sur une séance précise (unitaire ou au sein d'une sélection multi-jours)
+    if (sessionObj) {
+      setRaData(prev => ({
+        ...prev,
+        heure: heureVal,
+        groupe: forceGroup || sessionObj.groupe,
+        date_debut: sessionObj.date_iso || prev.date_debut,
+        date_fin: '' // Isole l'alerte sur ce jour précis
+      }));
+      const dayLabel = sessionObj.day_name ? `${sessionObj.day_name} ` : '';
+      setAutoFilledInfo(`Séance du ${dayLabel}${sessionObj.date} à ${sessionObj.horaire} : Groupe ${forceGroup || sessionObj.groupe} (${sessionObj.module || sessionObj.salle || ''})`);
+      return;
+    }
+
     if (isMulti || isAllDay) {
       const allGrp = profSeances.length > 0 && profSeances.every(s => s.groupe === profSeances[0].groupe)
         ? profSeances[0].groupe
         : 'Tous les groupes';
       setRaData(prev => ({ ...prev, heure: heureVal, groupe: allGrp }));
-      setAutoFilledInfo(`Toute la journée : s'applique à toutes les séances (${profSeances.length} séance(s) programmée(s))`);
+      setAutoFilledInfo(isMulti
+        ? `Toute la période : s'applique à toutes les séances (${profSeances.length} séance(s) programmée(s))`
+        : `Toute la journée : s'applique à toutes les séances (${profSeances.length} séance(s) programmée(s))`
+      );
       return;
     }
 
     if (forceGroup) {
       setRaData(prev => ({ ...prev, heure: heureVal, groupe: forceGroup }));
-      if (sessionObj) {
-        setAutoFilledInfo(`Séance ${sessionObj.horaire} : ${forceGroup} (${sessionObj.module || sessionObj.salle || ''})`);
-      }
       return;
     }
 
@@ -446,7 +478,8 @@ const DashboardHome = () => {
       });
       if (match) {
         matchedGroup = match.groupe;
-        matchedDetails = `Séance ${match.horaire} : ${match.groupe} (${match.module || match.salle || ''})`;
+        const dayLabel = match.day_name ? `${match.day_name} ` : '';
+        matchedDetails = `Séance du ${dayLabel}${match.date} à ${match.horaire} : Groupe ${match.groupe} (${match.module || match.salle || ''})`;
       }
     }
 
@@ -1258,46 +1291,129 @@ const DashboardHome = () => {
 
                           {raData.prof && profSeances.length > 0 && (
                             <div className="mb-2 p-2 rounded bg-light border shadow-sm">
-                              <div className="d-flex justify-content-between align-items-center mb-1">
-                                <small className="fw-bold" style={{ color: '#0B4F6C', fontSize: '0.78rem' }}>
+                              <div className="d-flex justify-content-between align-items-center mb-2 flex-wrap gap-1">
+                                <small className="fw-bold" style={{ color: '#0B4F6C', fontSize: '0.8rem' }}>
                                   📋 {profSeances.length} séance(s) trouvée(s) pour Prof. {raData.prof} :
                                 </small>
                                 {raData.date_fin && raData.date_fin > raData.date_debut && (
-                                  <span className="badge bg-info text-dark" style={{ fontSize: '0.68rem' }}>Période multi-jours</span>
+                                  <span className="badge bg-info text-dark" style={{ fontSize: '0.7rem' }}>
+                                    📅 Période multi-jours ({seancesByDay.length} jours avec cours)
+                                  </span>
                                 )}
                               </div>
-                              <div className="d-flex flex-wrap gap-1">
-                                {profSeances.map(s => {
-                                  const isSelected = (raData.heure === s.horaire || raData.heure === s.hd) && raData.groupe === s.groupe;
-                                  return (
+
+                              {seancesByDay.length > 1 ? (
+                                /* Période multi-jours : Groupement par date avec le jour bien visible */
+                                <div className="d-flex flex-column gap-2 mb-2">
+                                  {seancesByDay.map(dayGroup => (
+                                    <div key={dayGroup.date} className="p-2 bg-white rounded border shadow-xs">
+                                      <div className="d-flex align-items-center justify-content-between mb-1 pb-1 border-bottom flex-wrap gap-1">
+                                        <span className="badge bg-primary text-white" style={{ fontSize: '0.75rem', padding: '4px 8px' }}>
+                                          📅 {dayGroup.dayName ? `${dayGroup.dayName} ` : ''}{dayGroup.date}
+                                        </span>
+                                        <button
+                                          type="button"
+                                          className="btn btn-outline-warning btn-sm py-0 px-2 text-dark"
+                                          style={{ fontSize: '0.7rem', fontWeight: 600 }}
+                                          onClick={() => {
+                                            setRaCustomGroup(false);
+                                            setRaData(prev => ({
+                                              ...prev,
+                                              date_debut: dayGroup.dateIso || prev.date_debut,
+                                              date_fin: '',
+                                              heure: 'Toute la journée',
+                                              groupe: 'Tous les groupes'
+                                            }));
+                                            setAutoFilledInfo(`Toute la journée du ${dayGroup.dayName ? `${dayGroup.dayName} ` : ''}${dayGroup.date} (${dayGroup.seances.length} séance(s))`);
+                                          }}
+                                          title={`Appliquer pour toutes les séances du ${dayGroup.date} uniquement`}
+                                        >
+                                          ☀️ Toute la journée ({dayGroup.dayName || dayGroup.date})
+                                        </button>
+                                      </div>
+                                      <div className="d-flex flex-wrap gap-1 pt-1">
+                                        {dayGroup.seances.map(s => {
+                                          const isSelected = (raData.heure === s.horaire || raData.heure === s.hd) && 
+                                                             raData.groupe === s.groupe &&
+                                                             (raData.date_debut === s.date_iso || raData.date_debut === s.date);
+                                          return (
+                                            <button
+                                              key={s.id}
+                                              type="button"
+                                              className={`btn btn-sm ${isSelected ? 'btn-primary shadow-sm' : 'btn-outline-primary bg-white'} py-1 px-2 text-start`}
+                                              style={{ fontSize: '0.75rem' }}
+                                              onClick={() => {
+                                                setRaCustomGroup(false);
+                                                handleHeureSelect(s.horaire, s.groupe, s);
+                                              }}
+                                              title={`Séance du ${s.day_name} ${s.date} : ${s.module || ''} en salle ${s.salle || ''}`}
+                                            >
+                                              <span className="badge bg-light text-primary border me-1" style={{ fontSize: '0.68rem' }}>
+                                                {s.day_name ? `${s.day_name.slice(0, 3)}. ` : ''}{s.date.slice(0, 5)}
+                                              </span>
+                                              <strong>🕒 {s.horaire}</strong> — <span>{s.groupe}</span> {s.module ? <small className="opacity-75">({s.module})</small> : ''}
+                                            </button>
+                                          );
+                                        })}
+                                      </div>
+                                    </div>
+                                  ))}
+
+                                  <div className="pt-1">
                                     <button
-                                      key={s.id}
                                       type="button"
-                                      className={`btn btn-sm ${isSelected ? 'btn-primary shadow-sm' : 'btn-outline-primary bg-white'} py-1 px-2 text-start`}
-                                      style={{ fontSize: '0.75rem' }}
+                                      className={`btn btn-sm ${raData.heure === 'Toute la journée' && raData.date_fin ? 'btn-warning text-dark fw-bold shadow-sm' : 'btn-outline-warning text-dark bg-white'} py-1 px-3 w-100 text-center`}
+                                      style={{ fontSize: '0.78rem' }}
                                       onClick={() => {
                                         setRaCustomGroup(false);
-                                        handleHeureSelect(s.horaire, s.groupe, s);
+                                        handleHeureSelect('Toute la journée');
                                       }}
-                                      title={`Séance du ${s.date} : ${s.module || ''} en salle ${s.salle || ''}`}
+                                      title="Appliquer l'alerte à toutes les séances de l'ensemble de la période multi-jours"
                                     >
-                                      <strong>🕒 {s.horaire}</strong> — <span>{s.groupe}</span> {s.module ? <small className="opacity-75">({s.module})</small> : ''}
+                                      ☀️ Toute la période ({profSeances.length} séances sur {seancesByDay.length} jours)
                                     </button>
-                                  );
-                                })}
-                                <button
-                                  type="button"
-                                  className={`btn btn-sm ${raData.heure === 'Toute la journée' ? 'btn-warning text-dark fw-bold shadow-sm' : 'btn-outline-warning text-dark bg-white'} py-1 px-2`}
-                                  style={{ fontSize: '0.75rem' }}
-                                  onClick={() => {
-                                    setRaCustomGroup(false);
-                                    handleHeureSelect('Toute la journée');
-                                  }}
-                                  title="Appliquer l'alerte à toutes les séances programmées du professeur"
-                                >
-                                  ☀️ Toute la journée ({profSeances.length} séance{profSeances.length > 1 ? 's' : ''})
-                                </button>
-                              </div>
+                                  </div>
+                                </div>
+                              ) : (
+                                /* Jour unique : Affichage compact avec mention claire du jour et de la date */
+                                <div className="d-flex flex-wrap gap-1">
+                                  {profSeances.map(s => {
+                                    const isSelected = (raData.heure === s.horaire || raData.heure === s.hd) && raData.groupe === s.groupe;
+                                    return (
+                                      <button
+                                        key={s.id}
+                                        type="button"
+                                        className={`btn btn-sm ${isSelected ? 'btn-primary shadow-sm' : 'btn-outline-primary bg-white'} py-1 px-2 text-start`}
+                                        style={{ fontSize: '0.75rem' }}
+                                        onClick={() => {
+                                          setRaCustomGroup(false);
+                                          handleHeureSelect(s.horaire, s.groupe, s);
+                                        }}
+                                        title={`Séance du ${s.day_name} ${s.date} : ${s.module || ''} en salle ${s.salle || ''}`}
+                                      >
+                                        {s.day_name && (
+                                          <span className="badge bg-light text-primary border me-1" style={{ fontSize: '0.68rem' }}>
+                                            {s.day_name} {s.date.slice(0, 5)}
+                                          </span>
+                                        )}
+                                        <strong>🕒 {s.horaire}</strong> — <span>{s.groupe}</span> {s.module ? <small className="opacity-75">({s.module})</small> : ''}
+                                      </button>
+                                    );
+                                  })}
+                                  <button
+                                    type="button"
+                                    className={`btn btn-sm ${raData.heure === 'Toute la journée' ? 'btn-warning text-dark fw-bold shadow-sm' : 'btn-outline-warning text-dark bg-white'} py-1 px-2`}
+                                    style={{ fontSize: '0.75rem' }}
+                                    onClick={() => {
+                                      setRaCustomGroup(false);
+                                      handleHeureSelect('Toute la journée');
+                                    }}
+                                    title="Appliquer l'alerte à toutes les séances programmées du professeur"
+                                  >
+                                    ☀️ Toute la journée ({profSeances.length} séance{profSeances.length > 1 ? 's' : ''})
+                                  </button>
+                                </div>
+                              )}
                             </div>
                           )}
 
