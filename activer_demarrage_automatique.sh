@@ -32,13 +32,38 @@ if command -v apt-get >/dev/null 2>&1; then
     fi
 fi
 
-# 3. Désactivation de la mise en veille écran (HDMI Always ON)
+# 3. Connexion automatique au Bureau (sans mot de passe au boot) & HDMI Always ON
 if command -v raspi-config >/dev/null 2>&1; then
+    echo "🔓 Activation de l'ouverture de session Bureau automatique (sans mot de passe au boot)..."
+    sudo raspi-config nonint do_boot_behaviour B4 2>/dev/null || true
     sudo raspi-config nonint do_blanking 1 2>/dev/null || true
 fi
 
-# 4. Création de l'entrée XDG Autostart (~/.config/autostart/)
+# 4. Empêcher Chromium de demander le mot de passe système (GNOME Keyring / Trousseau)
+echo "🔑 Désactivation de la demande de mot de passe trousseau (Keyring) pour Chromium..."
+if [ -d "/etc/chromium.d" ]; then
+    echo 'export CHROMIUM_FLAGS="${CHROMIUM_FLAGS:-} --password-store=basic --use-mock-keychain --no-first-run --no-default-browser-check"' \
+        | sudo tee /etc/chromium.d/99-smart-esith-no-keyring >/dev/null 2>&1 || true
+fi
+if [ -d "/etc/chromium-browser/customizations" ]; then
+    echo 'CHROMIUM_FLAGS="${CHROMIUM_FLAGS:-} --password-store=basic --use-mock-keychain --no-first-run --no-default-browser-check"' \
+        | sudo tee /etc/chromium-browser/customizations/99-smart-esith-no-keyring >/dev/null 2>&1 || true
+fi
+
+# 5. Désactiver le verrouillage d'écran / écran de veille avec mot de passe
 mkdir -p "$AUTOSTART_DIR"
+if [ -f "/etc/xdg/autostart/light-locker.desktop" ]; then
+    cat <<EOF > "$AUTOSTART_DIR/light-locker.desktop"
+[Desktop Entry]
+Hidden=true
+EOF
+fi
+if [ -f "$HOME/.xscreensaver" ]; then
+    sed -i 's/^lock:.*/lock:\t\tFalse/' "$HOME/.xscreensaver" 2>/dev/null || true
+    sed -i 's/^mode:.*/mode:\t\toff/' "$HOME/.xscreensaver" 2>/dev/null || true
+fi
+
+# 6. Création de l'entrée XDG Autostart (~/.config/autostart/)
 
 cat <<EOF > "$AUTOSTART_FILE"
 [Desktop Entry]
@@ -60,11 +85,12 @@ if command -v gio >/dev/null 2>&1; then
     gio set "$AUTOSTART_FILE" metadata::trusted true 2>/dev/null || true
 fi
 
-# 5. Prise en charge complémentaire pour session LXDE-pi
+# 7. Prise en charge complémentaire pour session LXDE-pi
 LXDE_AUTOSTART_DIR="$HOME/.config/lxsession/LXDE-pi"
 if [ -d "$LXDE_AUTOSTART_DIR" ]; then
     LXDE_AUTOSTART_FILE="$LXDE_AUTOSTART_DIR/autostart"
     if [ -f "$LXDE_AUTOSTART_FILE" ]; then
+        sed -i '/xscreensaver/d' "$LXDE_AUTOSTART_FILE" 2>/dev/null || true
         if ! grep -q "demarrer_smart_esith_kiosk.sh" "$LXDE_AUTOSTART_FILE" 2>/dev/null; then
             echo "@/bin/bash \"$KIOSK_LAUNCHER\"" >> "$LXDE_AUTOSTART_FILE"
         fi
@@ -75,10 +101,10 @@ echo "=========================================================="
 echo "✅ DÉMARRAGE AUTOMATIQUE ACTIVÉ AVEC SUCCÈS !"
 echo "=========================================================="
 echo "Dès que la Raspberry Pi s'allume ou redémarre :"
-echo "  1. Le serveur Smart ESITH se lance automatiquement en arrière-plan."
-echo "  2. L'affichage dynamique du Hall s'ouvre directement en plein écran (Kiosk TV)."
-echo "  3. Le pointeur de la souris est totalement invisible sur l'écran."
-echo "  4. La mise en veille HDMI est désactivée (écran toujours allumé)."
+echo "  1. Le Bureau s'ouvre automatiquement sans demander de mot de passe."
+echo "  2. Le serveur Smart ESITH se lance automatiquement en arrière-plan."
+echo "  3. L'affichage du Hall s'ouvre directement en Kiosk TV sans popup Keyring."
+echo "  4. Le pointeur de la souris est invisible et la mise en veille est désactivée."
 echo ""
 echo "Fichier configuré : $AUTOSTART_FILE"
 echo "=========================================================="

@@ -87,6 +87,11 @@ launch_browser() {
 
         if [ "$BROWSER_TYPE" = "chromium" ]; then
             local KIOSK_PROFILE="/tmp/smart_esith_kiosk_${USER:-pi}"
+            # Éviter d'ouvrir un doublon si le mode Kiosk est déjà lancé
+            if pgrep -f "user-data-dir=$KIOSK_PROFILE" >/dev/null 2>&1; then
+                echo "ℹ️  Le mode Kiosk Chromium est déjà en cours d'exécution."
+                return
+            fi
             mkdir -p "$KIOSK_PROFILE" 2>/dev/null || true
             # Vider le cache disque pour forcer la prise en compte immédiate des dernières modifications
             rm -rf "$KIOSK_PROFILE/Default/Cache" "$KIOSK_PROFILE/Default/Code Cache" 2>/dev/null || true
@@ -95,11 +100,18 @@ launch_browser() {
                 sed -i 's/"exit_type":"Crashed"/"exit_type":"Normal"/' "$KIOSK_PROFILE/Default/Preferences" 2>/dev/null || true
                 sed -i 's/"exited_cleanly":false/"exited_cleanly":true/' "$KIOSK_PROFILE/Default/Preferences" 2>/dev/null || true
             fi
+            # --password-store=basic & --use-mock-keychain empêchent GNOME Keyring de demander le mot de passe système
             $RUN_PREFIX nohup "$BROWSER_BIN" \
                 --kiosk \
+                --password-store=basic \
+                --use-mock-keychain \
                 --noerrdialogs \
                 --disable-infobars \
                 --no-first-run \
+                --no-default-browser-check \
+                --disable-sync \
+                --disable-component-update \
+                --disable-background-networking \
                 --disable-session-crashed-bubble \
                 --check-for-update-interval=31536000 \
                 --disable-cache \
@@ -108,7 +120,7 @@ launch_browser() {
                 --disable-pinch \
                 --overscroll-history-navigation=0 \
                 --hide-scrollbars \
-                --disable-features=Translate \
+                --disable-features=Translate,MediaRouter \
                 --user-data-dir="$KIOSK_PROFILE" \
                 "$URL" >/dev/null 2>&1 </dev/null &
         elif [ "$BROWSER_TYPE" = "firefox" ]; then
@@ -119,7 +131,14 @@ launch_browser() {
     else
         echo "🌐 Démarrage du navigateur ($BROWSER_BIN)..."
         if [ "$BROWSER_TYPE" = "chromium" ]; then
-            $RUN_PREFIX nohup "$BROWSER_BIN" --app="$URL" >/dev/null 2>&1 </dev/null &
+            $RUN_PREFIX nohup "$BROWSER_BIN" \
+                --password-store=basic \
+                --use-mock-keychain \
+                --no-first-run \
+                --no-default-browser-check \
+                --disable-sync \
+                --noerrdialogs \
+                --app="$URL" >/dev/null 2>&1 </dev/null &
         else
             $RUN_PREFIX nohup "$BROWSER_BIN" "$URL" >/dev/null 2>&1 </dev/null &
         fi

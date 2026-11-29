@@ -97,10 +97,10 @@ if [ -f "$SCRIPT_DIR/backend/venv/bin/pip" ]; then
     echo "   ✅ Dépendances Python et PDF à jour (Pillow, PyMuPDF, etc.)."
 fi
 
-# 6. Configuration automatique du démarrage au boot (Kiosk TV)
+# 6. Configuration automatique du démarrage au boot (Kiosk TV sans mot de passe)
 if [ -f "$SCRIPT_DIR/activer_demarrage_automatique.sh" ]; then
-    bash "$SCRIPT_DIR/activer_demarrage_automatique.sh" >/dev/null 2>&1 || true
-    echo "   🚀 Démarrage automatique Kiosk au boot configuré avec succès."
+    bash "$SCRIPT_DIR/activer_demarrage_automatique.sh" >/dev/null || true
+    echo "   🚀 Démarrage automatique Kiosk au boot configuré (sans demande de mot de passe)."
 fi
 
 echo ""

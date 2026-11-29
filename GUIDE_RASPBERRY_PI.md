@@ -121,3 +121,9 @@ Le serveur écoute sur toutes les interfaces (`0.0.0.0:5001`). Le script affiche
    sudo apt update && sudo apt install -y python3-venv python3-pip
    ```
 
+4. **Demande de mot de passe au démarrage ou à l'ouverture de Chromium (*« Déverrouiller le trousseau de clés »*) ?**
+   Les scripts incluent automatiquement :
+   - Les options Chromium `--password-store=basic --use-mock-keychain` (plus la configuration `/etc/chromium.d/99-smart-esith-no-keyring` / `/etc/chromium-browser/customizations/99-smart-esith-no-keyring`) qui empêchent GNOME Keyring de demander le mot de passe système à l'ouverture de Chromium.
+   - L'activation de l'autologin Bureau sans mot de passe (`sudo raspi-config nonint do_boot_behaviour B4`) et la désactivation du verrouillage d'écran (`light-locker` / `xscreensaver`) via `activer_demarrage_automatique.sh`.
+   Exécutez simplement `bash mettre_a_jour_rpi.sh` puis redémarrez (`sudo reboot`) pour tout appliquer.
+
