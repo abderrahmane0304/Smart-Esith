@@ -21,6 +21,26 @@ const DashboardHome = () => {
   };
   const [eventListKey, setEventListKey] = useState(0);
   const [activeAlertes, setActiveAlertes] = useState({ retards: [], absences: [], salles: [] });
+  const [selectedAlertDate, setSelectedAlertDate] = useState('');
+  const [alertScope, setAlertScope] = useState('week'); // 'week' ou 'all'
+
+  const JOURS_FR_JS = ['Dimanche', 'Lundi', 'Mardi', 'Mercredi', 'Jeudi', 'Vendredi', 'Samedi'];
+
+  const formatDateWithDay = (dateStr) => {
+    if (!dateStr) return '';
+    let parts, d;
+    if (dateStr.includes('/')) {
+      parts = dateStr.split('/');
+      if (parts.length === 3) d = new Date(parseInt(parts[2], 10), parseInt(parts[1], 10) - 1, parseInt(parts[0], 10));
+    } else if (dateStr.includes('-')) {
+      parts = dateStr.split('-');
+      if (parts.length === 3) d = new Date(parseInt(parts[0], 10), parseInt(parts[1], 10) - 1, parseInt(parts[2], 10));
+    }
+    if (!d || isNaN(d.getTime())) return dateStr;
+    const dayName = JOURS_FR_JS[d.getDay()];
+    const formatted = dateStr.includes('/') ? dateStr : `${String(d.getDate()).padStart(2, '0')}/${String(d.getMonth() + 1).padStart(2, '0')}/${d.getFullYear()}`;
+    return `${dayName} ${formatted}`;
+  };
 
   const getTodayIso = () => {
     const d = new Date();
@@ -273,12 +293,14 @@ const DashboardHome = () => {
     }
   };
 
-  const fetchAlertes = async () => {
+  const fetchAlertes = async (scopeParam) => {
     try {
+      const scope = scopeParam !== undefined ? scopeParam : alertScope;
+      const urlParams = scope === 'all' ? '?scope=all' : '';
       const [resR, resA, resS] = await Promise.all([
-        apiClient.get('/retards'),
-        apiClient.get('/absences'),
-        apiClient.get('/changements-salle'),
+        apiClient.get(`/retards${urlParams}`),
+        apiClient.get(`/absences${urlParams}`),
+        apiClient.get(`/changements-salle${urlParams}`),
       ]);
       setActiveAlertes({
         retards: resR.data || [],
@@ -289,6 +311,44 @@ const DashboardHome = () => {
       console.error(err);
     }
   };
+
+  const normDateStr = (d) => {
+    if (!d) return '';
+    if (d.includes('-')) {
+      const parts = d.split('-');
+      if (parts.length === 3) return `${parts[2].padStart(2, '0')}/${parts[1].padStart(2, '0')}/${parts[0]}`;
+    }
+    return d;
+  };
+
+  const matchesSelectedDate = (itemDate) => {
+    if (!selectedAlertDate) return true;
+    return normDateStr(itemDate) === normDateStr(selectedAlertDate);
+  };
+
+  const matchesAlertFilter = (item) => {
+    if (!item) return false;
+    return matchesSelectedFiliere(item.groupe) && matchesSelectedDate(item.date);
+  };
+
+  const availableAlertDates = React.useMemo(() => {
+    const datesMap = new Map();
+    [...activeAlertes.absences, ...activeAlertes.retards, ...activeAlertes.salles].forEach(item => {
+      if (item.date) {
+        const norm = normDateStr(item.date);
+        datesMap.set(norm, (datesMap.get(norm) || 0) + 1);
+      }
+    });
+    return Array.from(datesMap.entries())
+      .map(([date, count]) => ({ date, count, label: formatDateWithDay(date) }))
+      .sort((a, b) => {
+        const parse = (s) => {
+          const p = s.split('/');
+          return p.length === 3 ? new Date(p[2], p[1] - 1, p[0]).getTime() : 0;
+        };
+        return parse(a.date) - parse(b.date);
+      });
+  }, [activeAlertes]);
 
   const fetchStats = async () => {
     try {
@@ -580,11 +640,14 @@ const DashboardHome = () => {
     }
   };
 
-  const handleDeleteAbsence = async (id) => {
-    if (window.confirm('Supprimer cette absence ?')) {
+  const handleDeleteAbsence = async (id, deleteAll = false) => {
+    const confirmMsg = deleteAll
+      ? 'Supprimer toute la période multi-jours pour ce professeur ?'
+      : 'Supprimer cette absence pour ce jour précis ?';
+    if (window.confirm(confirmMsg)) {
       try {
-        await apiClient.delete(`/absences/${id}`);
-        showNotification('Absence supprimée avec succès', 'success');
+        await apiClient.delete(`/absences/${id}${deleteAll ? '?delete_all=true' : ''}`);
+        showNotification(deleteAll ? 'Période d\'absence supprimée avec succès' : 'Absence supprimée avec succès', 'success');
         fetchAlertes();
       } catch (err) {
         showNotification(err.response?.data?.error || 'Erreur lors de la suppression', 'danger');
@@ -1251,6 +1314,28 @@ const DashboardHome = () => {
                           </div>
                         )}
 
+                        {/* Aperçu clair de la date exacte sélectionnée */}
+                        {raData.date_debut && (
+                          <div className="mb-3">
+                            <div className="p-2 rounded bg-light border small d-flex align-items-center justify-content-between flex-wrap gap-1" style={{ fontSize: '0.78rem' }}>
+                              <span>
+                                📆 <strong>Date exacte sélectionnée :</strong>{' '}
+                                <span className="text-primary fw-bold">
+                                  {formatDateWithDay(raData.date_debut)}
+                                </span>
+                                {raData.type === 'ABSENCE' && raData.date_fin && raData.date_fin !== raData.date_debut && (
+                                  <span> au <strong className="text-primary">{formatDateWithDay(raData.date_fin)}</strong></span>
+                                )}
+                              </span>
+                              {raData.type === 'ABSENCE' && raData.date_fin && raData.date_fin !== raData.date_debut && (
+                                <span className="badge bg-info text-dark">
+                                  Période multi-jours
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                        )}
+
                         <div className="mb-3">
                           <label className="form-label small fw-bold text-muted mb-1">Professeur concerné *</label>
                           {activePeriod.active && activePeriod.professors.length > 0 ? (
@@ -1667,21 +1752,45 @@ const DashboardHome = () => {
                       <div className="d-flex justify-content-between align-items-center mb-3 flex-wrap gap-2">
                         <div>
                           <h5 className="fw-bold m-0" style={{ color: '#0B4F6C' }}>Alertes & Déclarations de la Semaine</h5>
-                          <small className="text-muted">Conserve toutes les alertes de la semaine en cours (se réinitialise automatiquement chaque lundi)</small>
+                          <small className="text-muted">
+                            {alertScope === 'all'
+                              ? 'Affichage de toutes les alertes des 30 derniers jours (historique récent inclus)'
+                              : 'Conserve toutes les alertes de la semaine en cours (se réinitialise automatiquement chaque lundi)'}
+                          </small>
                         </div>
-                        <button type="button" className="btn btn-sm btn-outline-secondary" onClick={fetchAlertes}>
-                          🔄 Rafraîchir
-                        </button>
+                        <div className="d-flex align-items-center gap-2 flex-wrap">
+                          <div className="btn-group btn-group-sm" role="group">
+                            <button
+                              type="button"
+                              className={`btn ${alertScope === 'week' ? 'btn-primary' : 'btn-outline-primary'}`}
+                              onClick={() => { setAlertScope('week'); fetchAlertes('week'); }}
+                            >
+                              📅 Semaine en cours
+                            </button>
+                            <button
+                              type="button"
+                              className={`btn ${alertScope === 'all' ? 'btn-primary' : 'btn-outline-primary'}`}
+                              onClick={() => { setAlertScope('all'); fetchAlertes('all'); }}
+                              title="Afficher les alertes jusqu'à un mois en arrière pour vérifier ou réclamer les jours passés"
+                            >
+                              🗓️ 30 derniers jours
+                            </button>
+                          </div>
+                          <button type="button" className="btn btn-sm btn-outline-secondary" onClick={() => fetchAlertes()}>
+                            🔄 Rafraîchir
+                          </button>
+                        </div>
                       </div>
 
-                      {/* Filtre par filière issu du planning importé */}
-                      <div className="d-flex align-items-center gap-2 mb-4 p-2 bg-light rounded border flex-wrap">
-                        <span className="small fw-bold text-muted">🏷️ Filtrer par Filière / Cycle :</span>
-                        {activePeriod.active && (activePeriod.filieres?.length > 0 || Object.keys(activePeriod.filieres_by_cycle || {}).length > 0) ? (
-                          <div className="d-flex align-items-center gap-2 flex-wrap">
+                      {/* Barre de filtres combinés : Filière & Date exacte */}
+                      <div className="d-flex align-items-center gap-3 mb-4 p-3 bg-light rounded border flex-wrap">
+                        {/* Filtre par filière */}
+                        <div className="d-flex align-items-center gap-2 flex-wrap">
+                          <span className="small fw-bold text-muted">🏷️ Filière / Cycle :</span>
+                          {activePeriod.active && (activePeriod.filieres?.length > 0 || Object.keys(activePeriod.filieres_by_cycle || {}).length > 0) ? (
                             <select
                               className="form-select form-select-sm"
-                              style={{ minWidth: '220px', maxWidth: '340px' }}
+                              style={{ minWidth: '180px', maxWidth: '300px' }}
                               value={selectedFiliere}
                               onChange={e => setSelectedFiliere(e.target.value)}
                             >
@@ -1711,47 +1820,80 @@ const DashboardHome = () => {
                                 </optgroup>
                               )}
                             </select>
-                            {selectedFiliere && (
-                              <button
-                                type="button"
-                                className="btn btn-sm btn-outline-secondary"
-                                onClick={() => setSelectedFiliere('')}
-                              >
-                                ✕ Réinitialiser
-                              </button>
-                            )}
-                          </div>
-                        ) : (
-                          <span className="badge bg-secondary">Aucune filière dans le planning actif</span>
+                          ) : (
+                            <span className="badge bg-secondary">Planning non chargé</span>
+                          )}
+                        </div>
+
+                        {/* Filtre par date exacte */}
+                        <div className="d-flex align-items-center gap-2 flex-wrap">
+                          <span className="small fw-bold text-muted">📅 Date exacte :</span>
+                          <select
+                            className="form-select form-select-sm"
+                            style={{ minWidth: '200px', maxWidth: '320px' }}
+                            value={selectedAlertDate}
+                            onChange={e => setSelectedAlertDate(e.target.value)}
+                          >
+                            <option value="">Toutes les dates ({availableAlertDates.length} jour{availableAlertDates.length > 1 ? 's' : ''})</option>
+                            {availableAlertDates.map(item => (
+                              <option key={item.date} value={item.date}>
+                                {item.label} ({item.count} alerte{item.count > 1 ? 's' : ''})
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+
+                        {/* Bouton Réinitialiser */}
+                        {(selectedFiliere || selectedAlertDate) && (
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-outline-secondary"
+                            onClick={() => { setSelectedFiliere(''); setSelectedAlertDate(''); }}
+                          >
+                            ✕ Réinitialiser filtres
+                          </button>
                         )}
-                        {selectedFiliere && (
-                          <span className="badge bg-primary ms-auto">
-                            {selectedFiliere.startsWith('CYCLE:')
-                              ? `Cycle : ${selectedFiliere.split(':')[1]}`
-                              : `Filière : ${selectedFiliere}`}
-                          </span>
-                        )}
+
+                        {/* Badges filtres actifs */}
+                        <div className="ms-auto d-flex gap-1 flex-wrap">
+                          {selectedFiliere && (
+                            <span className="badge bg-primary">
+                              {selectedFiliere.startsWith('CYCLE:')
+                                ? `Cycle : ${selectedFiliere.split(':')[1]}`
+                                : `Filière : ${selectedFiliere}`}
+                            </span>
+                          )}
+                          {selectedAlertDate && (
+                            <span className="badge bg-info text-dark">
+                              📅 {formatDateWithDay(selectedAlertDate)}
+                            </span>
+                          )}
+                        </div>
                       </div>
 
                       <div className="dash-alertes-grid">
                         {/* Retards */}
                         <div>
                           <h6 className="fw-bold text-warning mb-3">
-                            ⏱️ Retards Professeurs ({activeAlertes.retards.filter(r => matchesSelectedFiliere(r.groupe)).length})
+                            ⏱️ Retards Professeurs ({activeAlertes.retards.filter(matchesAlertFilter).length})
                           </h6>
-                          {activeAlertes.retards.filter(r => matchesSelectedFiliere(r.groupe)).length === 0 ? (
-                            <p className="text-muted small">Aucun retard déclaré {selectedFiliere ? `pour ${selectedFiliere}` : ''}</p>
+                          {activeAlertes.retards.filter(matchesAlertFilter).length === 0 ? (
+                            <p className="text-muted small">
+                              Aucun retard déclaré {selectedFiliere ? `pour ${selectedFiliere}` : ''} {selectedAlertDate ? `le ${selectedAlertDate}` : ''}
+                            </p>
                           ) : (
                             <ul className="list-group list-group-flush">
                               {activeAlertes.retards
-                                .filter(r => matchesSelectedFiliere(r.groupe))
+                                .filter(matchesAlertFilter)
                                 .map(r => (
                                 <li key={r.id} className="list-group-item d-flex justify-content-between align-items-center flex-wrap gap-2 px-0 py-2 border-bottom">
                                   <div className="text-break me-2">
                                     <span className="fw-bold">{r.prof}</span> <span className="badge bg-secondary ms-1">{r.groupe}</span>
-                                    <div className="text-muted small">
-                                      <span className="badge bg-light text-dark border me-1">📅 {r.date}</span>
-                                      Heure: {r.heure_prevue} • Retard: {r.duree_retard || 'Non précisé'}
+                                    <div className="text-muted small mt-1">
+                                      <span className="badge bg-warning-subtle text-dark border border-warning me-1 fw-bold" style={{ fontSize: '0.78rem' }}>
+                                        📅 {r.date_formatted || formatDateWithDay(r.date)}
+                                      </span>
+                                      Heure: <strong>{r.heure_prevue}</strong> • Retard: {r.duree_retard || 'Non précisé'}
                                     </div>
                                   </div>
                                   <button className="btn btn-sm btn-outline-danger flex-shrink-0" onClick={() => handleDeleteRetard(r.id)}>Supprimer</button>
@@ -1764,28 +1906,53 @@ const DashboardHome = () => {
                         {/* Absences */}
                         <div>
                           <h6 className="fw-bold text-danger mb-3">
-                            🚫 Absences Professeurs ({activeAlertes.absences.filter(a => matchesSelectedFiliere(a.groupe)).length})
+                            🚫 Absences Professeurs ({activeAlertes.absences.filter(matchesAlertFilter).length})
                           </h6>
-                          {activeAlertes.absences.filter(a => matchesSelectedFiliere(a.groupe)).length === 0 ? (
-                            <p className="text-muted small">Aucune absence déclarée {selectedFiliere ? `pour ${selectedFiliere}` : ''}</p>
+                          {activeAlertes.absences.filter(matchesAlertFilter).length === 0 ? (
+                            <p className="text-muted small">
+                              Aucune absence déclarée {selectedFiliere ? `pour ${selectedFiliere}` : ''} {selectedAlertDate ? `le ${selectedAlertDate}` : ''}
+                            </p>
                           ) : (
                             <ul className="list-group list-group-flush">
                               {activeAlertes.absences
-                                .filter(a => matchesSelectedFiliere(a.groupe))
+                                .filter(matchesAlertFilter)
                                 .map(a => (
                                 <li key={a.id} className="list-group-item d-flex justify-content-between align-items-center flex-wrap gap-2 px-0 py-2 border-bottom">
                                   <div className="text-break me-2">
                                     <span className="fw-bold">{a.prof}</span> <span className="badge bg-secondary ms-1">{a.groupe}</span>
-                                    <div className="text-muted small">
-                                      {a.date_fin && a.date_fin !== a.date ? (
-                                        <span className="badge bg-danger-subtle text-danger border border-danger-subtle me-1">📅 Du {a.date} au {a.date_fin}</span>
-                                      ) : (
-                                        <span className="badge bg-light text-dark border me-1">📅 {a.date}</span>
+                                    <div className="text-muted small mt-1">
+                                      {/* Date EXACTE bien mise en valeur */}
+                                      <span className="badge bg-danger text-white me-1 fw-bold" style={{ fontSize: '0.8rem' }}>
+                                        📅 {a.date_formatted || formatDateWithDay(a.date)}
+                                      </span>
+                                      {/* Mention de la période si multi-jours sans écraser la date du jour */}
+                                      {a.is_multi_day && (
+                                        <span className="badge bg-danger-subtle text-danger border border-danger-subtle me-1" style={{ fontSize: '0.72rem' }} title={`Déclaré pour la période du ${a.periode_debut || a.date} au ${a.date_fin}`}>
+                                          🔗 Période : {a.periode_debut ? `${a.periode_debut} ➔ ${a.date_fin}` : `jusqu'au ${a.date_fin}`}
+                                        </span>
                                       )}
-                                      Heure: {a.heure} • Motif: {a.motif || 'Non précisé'}
+                                      Heure: <strong>{a.heure}</strong> • Motif: {a.motif || 'Non précisé'}
                                     </div>
                                   </div>
-                                  <button className="btn btn-sm btn-outline-danger flex-shrink-0" onClick={() => handleDeleteAbsence(a.id)}>Supprimer</button>
+                                  <div className="d-flex gap-1 flex-shrink-0">
+                                    <button 
+                                      className="btn btn-sm btn-outline-danger" 
+                                      onClick={() => handleDeleteAbsence(a.id, false)}
+                                      title="Supprimer l'absence pour ce jour précis uniquement"
+                                    >
+                                      Supprimer ce jour
+                                    </button>
+                                    {a.is_multi_day && (
+                                      <button 
+                                        className="btn btn-sm btn-outline-secondary" 
+                                        onClick={() => handleDeleteAbsence(a.id, true)}
+                                        title="Supprimer toute la période multi-jours pour ce professeur"
+                                        style={{ fontSize: '0.72rem' }}
+                                      >
+                                        Toute la période
+                                      </button>
+                                    )}
+                                  </div>
                                 </li>
                               ))}
                             </ul>
@@ -1795,18 +1962,23 @@ const DashboardHome = () => {
                         {/* Changements de Salle */}
                         <div>
                           <h6 className="fw-bold mb-3" style={{ color: '#145a32' }}>
-                            📍 Changements de Salle ({activeAlertes.salles.filter(s => matchesSelectedFiliere(s.groupe)).length})
+                            📍 Changements de Salle ({activeAlertes.salles.filter(matchesAlertFilter).length})
                           </h6>
-                          {activeAlertes.salles.filter(s => matchesSelectedFiliere(s.groupe)).length === 0 ? (
-                            <p className="text-muted small">Aucun changement de salle {selectedFiliere ? `pour ${selectedFiliere}` : ''}</p>
+                          {activeAlertes.salles.filter(matchesAlertFilter).length === 0 ? (
+                            <p className="text-muted small">
+                              Aucun changement de salle {selectedFiliere ? `pour ${selectedFiliere}` : ''} {selectedAlertDate ? `le ${selectedAlertDate}` : ''}
+                            </p>
                           ) : (
                             <ul className="list-group list-group-flush">
                               {activeAlertes.salles
-                                .filter(s => matchesSelectedFiliere(s.groupe))
+                                .filter(matchesAlertFilter)
                                 .map(s => (
                                 <li key={s.id} className="list-group-item d-flex justify-content-between align-items-center flex-wrap gap-2 px-0 py-2 border-bottom">
                                   <div className="text-break me-2">
                                     <span className="badge me-1" style={{ backgroundColor: '#145a32', color: '#ffffff' }}>{s.groupe}</span>
+                                    <span className="badge bg-light text-dark border me-1 small">
+                                      📅 {s.date_formatted || formatDateWithDay(s.date)}
+                                    </span>
                                     <span className="text-decoration-line-through text-muted small">{s.ancienne_salle || s.ancienneSalle}</span>
                                     <span className="mx-1">➔</span>
                                     <span className="fw-bold" style={{ color: '#145a32' }}>{s.nouvelle_salle || s.nouvelleSalle}</span>

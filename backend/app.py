@@ -2900,10 +2900,11 @@ def changement_salle(current_user):
 
 
 def _active_for_date(db, model):
-    """Retourne les déclarations actives de la semaine courante (du lundi au dimanche).
-    Conserve toutes les alertes de la semaine dans la liste des déclarations,
-    et se réinitialise automatiquement au début de chaque nouvelle semaine (lundi)
-    pour afficher uniquement les alertes de la semaine actuelle.
+    """Retourne les déclarations actives.
+    Par défaut : semaine courante (du lundi au dimanche).
+    Si 'date' est spécifié : retourne les alertes de cette date précise.
+    Si 'scope=all' ou 'scope=month' ou 'scope=history' : retourne toutes les alertes actives des 30 derniers jours.
+    Si 'date_debut' et 'date_fin' sont spécifiés : filtre par plage de dates.
     """
     cleanup_expired_records(db)
     req_date = request.args.get('date')
@@ -2911,11 +2912,38 @@ def _active_for_date(db, model):
         target_date = normalize_date(req_date)
         return db.query(model).filter_by(actif=True, date=target_date).all()
 
+    req_scope = (request.args.get('scope') or request.args.get('filter') or '').lower()
+    req_d_start = request.args.get('date_debut') or request.args.get('start')
+    req_d_end = request.args.get('date_fin') or request.args.get('end')
+
     today = datetime.date.today()
+    all_active = db.query(model).filter_by(actif=True).all()
+
+    if req_scope in ('all', 'history', 'month', '30d'):
+        cutoff = today - datetime.timedelta(days=30)
+        filtered = []
+        for rec in all_active:
+            d_start = parse_date(rec.date)
+            if not d_start or d_start >= cutoff:
+                filtered.append(rec)
+        filtered.sort(key=lambda x: (parse_date(x.date) or today, clean(getattr(x, 'prof', '')) or clean(getattr(x, 'groupe', ''))), reverse=True)
+        return filtered
+
+    if req_d_start and req_d_end:
+        p_start = parse_date(normalize_date(req_d_start))
+        p_end = parse_date(normalize_date(req_d_end))
+        if p_start and p_end:
+            filtered = []
+            for rec in all_active:
+                d = parse_date(rec.date)
+                if d and p_start <= d <= p_end:
+                    filtered.append(rec)
+            filtered.sort(key=lambda x: (parse_date(x.date) or today, clean(getattr(x, 'prof', '')) or clean(getattr(x, 'groupe', ''))))
+            return filtered
+
     current_monday = today - datetime.timedelta(days=today.weekday())
     current_sunday = current_monday + datetime.timedelta(days=6)
 
-    all_active = db.query(model).filter_by(actif=True).all()
     week_alerts = []
     for rec in all_active:
         d_start = parse_date(rec.date)
@@ -2933,15 +2961,45 @@ def _active_for_date(db, model):
 def get_absences():
     db = get_db()
     rows = _active_for_date(db, Absence)
-    return jsonify([{
-        "id": a.id,
-        "groupe": clean(a.groupe),
-        "prof": clean(a.prof),
-        "date": clean(a.date),
-        "date_fin": clean(getattr(a, 'date_fin', None)) or clean(a.date),
-        "heure": clean(a.heure),
-        "motif": clean(a.motif)
-    } for a in rows])
+
+    # Identifie la date de début de chaque période déclarée
+    # En regroupant les absences multi-jours par (prof, heure, date_fin)
+    periode_starts = {}
+    for a in rows:
+        end_d = clean(getattr(a, 'date_fin', None))
+        if end_d and end_d != clean(a.date):
+            key = (clean(a.prof).lower(), clean(a.heure), end_d)
+            d_val = parse_date(a.date)
+            if d_val:
+                if key not in periode_starts or d_val < periode_starts[key]:
+                    periode_starts[key] = d_val
+
+    results = []
+    for a in rows:
+        d_obj = parse_date(a.date)
+        day_name = JOURS_FR.get(d_obj.weekday(), "") if d_obj else ""
+        date_formatted = f"{day_name} {clean(a.date)}" if day_name else clean(a.date)
+
+        end_d = clean(getattr(a, 'date_fin', None)) or clean(a.date)
+        key = (clean(a.prof).lower(), clean(a.heure), end_d)
+        is_multi = bool(end_d and end_d != clean(a.date))
+        p_start_obj = periode_starts.get(key)
+        p_start_str = p_start_obj.strftime('%d/%m/%Y') if p_start_obj else clean(a.date)
+
+        results.append({
+            "id": a.id,
+            "groupe": clean(a.groupe),
+            "prof": clean(a.prof),
+            "date": clean(a.date),
+            "day_name": day_name,
+            "date_formatted": date_formatted,
+            "date_fin": end_d,
+            "periode_debut": p_start_str,
+            "is_multi_day": is_multi,
+            "heure": clean(a.heure),
+            "motif": clean(a.motif)
+        })
+    return jsonify(results)
 
 
 @app.route('/api/absences/<int:id>', methods=['DELETE'])
@@ -2966,7 +3024,22 @@ def delete_absence(current_user, id):
 def get_retards():
     db = get_db()
     rows = _active_for_date(db, Retard)
-    return jsonify([{"id": r.id, "groupe": clean(r.groupe), "prof": clean(r.prof), "date": clean(r.date), "heure_prevue": clean(r.heure_prevue), "duree_retard": clean(r.duree_retard)} for r in rows])
+    results = []
+    for r in rows:
+        d_obj = parse_date(r.date)
+        day_name = JOURS_FR.get(d_obj.weekday(), "") if d_obj else ""
+        date_formatted = f"{day_name} {clean(r.date)}" if day_name else clean(r.date)
+        results.append({
+            "id": r.id,
+            "groupe": clean(r.groupe),
+            "prof": clean(r.prof),
+            "date": clean(r.date),
+            "day_name": day_name,
+            "date_formatted": date_formatted,
+            "heure_prevue": clean(r.heure_prevue),
+            "duree_retard": clean(r.duree_retard)
+        })
+    return jsonify(results)
 
 
 @app.route('/api/retards/<int:id>', methods=['DELETE'])
@@ -2987,7 +3060,22 @@ def delete_retard(current_user, id):
 def get_changements():
     db = get_db()
     rows = _active_for_date(db, ChangementSalle)
-    return jsonify([{"id": c.id, "groupe": clean(c.groupe), "ancienne_salle": clean(c.ancienne_salle), "nouvelle_salle": clean(c.nouvelle_salle), "date": clean(c.date), "heure": clean(c.heure_creation)} for c in rows])
+    results = []
+    for c in rows:
+        d_obj = parse_date(c.date)
+        day_name = JOURS_FR.get(d_obj.weekday(), "") if d_obj else ""
+        date_formatted = f"{day_name} {clean(c.date)}" if day_name else clean(c.date)
+        results.append({
+            "id": c.id,
+            "groupe": clean(c.groupe),
+            "ancienne_salle": clean(c.ancienne_salle),
+            "nouvelle_salle": clean(c.nouvelle_salle),
+            "date": clean(c.date),
+            "day_name": day_name,
+            "date_formatted": date_formatted,
+            "heure": clean(c.heure_creation)
+        })
+    return jsonify(results)
 
 
 @app.route('/api/changements-salle/<int:id>', methods=['DELETE'])

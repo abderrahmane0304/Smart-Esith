@@ -1274,6 +1274,70 @@ def test_auto_fill_seances_prof_and_multi_session_alert(client):
         db.close()
 
 
+def test_exact_date_formatting_and_scope(client):
+    """Vérifie que les alertes d'absence retournent la date exacte avec le jour de la semaine (Mardi 24/11/2026)
+    sans écraser la date de chaque enregistrement par une plage floue."""
+    from app import Absence, SessionLocal
+    db = SessionLocal()
+    test_prof = "PROF_DATE_EXACTE_TEST"
+
+    login_res = client.post('/api/auth/login', json={"username": "scolarite", "password": "esith2024"})
+    assert login_res.status_code == 200
+    auth_header = {"Authorization": f"Bearer {login_res.get_json()['token']}"}
+
+    db.query(Absence).filter_by(prof=test_prof).delete()
+    db.commit()
+
+    try:
+        # Déclaration multi-jours : 24/11/2026 au 26/11/2026 (Mardi, Mercredi, Jeudi)
+        res_dec = client.post('/api/declare-retard-absence', json={
+            "type": "ABSENCE",
+            "prof": test_prof,
+            "groupe": "Tous les groupes",
+            "heure": "Toute la journée",
+            "motif": "Congé maladie",
+            "date_debut": "2026-11-24",
+            "date_fin": "2026-11-26"
+        }, headers=auth_header)
+        assert res_dec.status_code == 200
+
+        # Récupération avec scope=all
+        res_abs = client.get('/api/absences?scope=all')
+        assert res_abs.status_code == 200
+        absences = [a for a in res_abs.get_json() if a['prof'] == test_prof]
+        assert len(absences) == 3
+
+        # Vérifie que chaque enregistrement a sa date exacte et son jour précis
+        date_map = {a['date']: a for a in absences}
+        assert '24/11/2026' in date_map
+        assert '25/11/2026' in date_map
+        assert '26/11/2026' in date_map
+
+        assert date_map['24/11/2026']['day_name'] == "Mardi"
+        assert date_map['24/11/2026']['date_formatted'] == "Mardi 24/11/2026"
+        assert date_map['24/11/2026']['is_multi_day'] is True
+
+        assert date_map['25/11/2026']['day_name'] == "Mercredi"
+        assert date_map['25/11/2026']['date_formatted'] == "Mercredi 25/11/2026"
+
+        assert date_map['26/11/2026']['day_name'] == "Jeudi"
+        assert date_map['26/11/2026']['date_formatted'] == "Jeudi 26/11/2026"
+
+        # Test filtre par date précise
+        res_filtered = client.get('/api/absences?date=25/11/2026')
+        assert res_filtered.status_code == 200
+        filtered = [a for a in res_filtered.get_json() if a['prof'] == test_prof]
+        assert len(filtered) == 1
+        assert filtered[0]['date'] == '25/11/2026'
+        assert filtered[0]['date_formatted'] == 'Mercredi 25/11/2026'
+
+    finally:
+        db.query(Absence).filter_by(prof=test_prof).delete()
+        db.commit()
+        db.close()
+
+
+
 
 
 
